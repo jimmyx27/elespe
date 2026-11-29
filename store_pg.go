@@ -51,9 +51,9 @@ type postgresStore struct {
 	accountCache          map[string]*UserAccount
 	badgesCache           map[string][]Badge
 	favsCache             map[string][]Favorite
-	userVerseCompCache    map[string]int               // key: uid + "|" + trans + "|" + book + ":" + ch + ":" + v
+	userVerseCompCache    map[string]int // key: uid + "|" + trans + "|" + book + ":" + ch + ":" + v
 	dirtyUserVerseComps   map[string]dirtyVerseCompItem
-	globalVerseCompCache  map[string]int               // key: trans + "|" + book + ":" + ch + ":" + v
+	globalVerseCompCache  map[string]int // key: trans + "|" + book + ":" + ch + ":" + v
 	dirtyGlobalVerseComps map[string]dirtyVerseCompItem
 	leaderboardsCache     map[string]cachedLeaderboards
 	crowdMetricsCache     *CrowdMetrics
@@ -991,10 +991,13 @@ func (s *postgresStore) AwardBadge(ctx context.Context, uid string, badge Badge)
 
 // ---- Accounts & Identity Implementation ----
 
-func (s *postgresStore) RegisterAccount(ctx context.Context, username, email, passwordHash, displayName, avatarColor, anonUID string) (*UserAccount, error) {
+func (s *postgresStore) RegisterAccount(ctx context.Context, username, email, password, displayName, avatarColor, anonUID string) (*UserAccount, error) {
 	username = strings.TrimSpace(username)
 	if username == "" {
 		return nil, errors.New("username cannot be empty")
+	}
+	if len(username) > 40 {
+		return nil, errors.New("username too long")
 	}
 	accountUID := "acc_" + username
 	if displayName == "" {
@@ -1005,21 +1008,24 @@ func (s *postgresStore) RegisterAccount(ctx context.Context, username, email, pa
 	}
 
 	_ = s.EnsureUser(ctx, accountUID)
-	saltedHash := saltPasswordHash(passwordHash)
+	pwHash, err := hashPassword(password)
+	if err != nil {
+		return nil, err
+	}
 
-	_, err := s.pool.Exec(ctx, `
+	_, err = s.pool.Exec(ctx, `
 		INSERT INTO user_accounts (uid, username, email, password_hash, display_name, avatar_color)
 		VALUES ($1, $2, $3, $4, $5, $6)
-	`, accountUID, username, email, saltedHash, displayName, avatarColor)
+	`, accountUID, username, strings.TrimSpace(email), pwHash, displayName, avatarColor)
 	if err != nil {
-		return nil, fmt.Errorf("username or account already exists: %w", err)
+		return nil, fmt.Errorf("username or account already exists")
 	}
 
 	acc := &UserAccount{
 		UID:         accountUID,
 		Username:    username,
 		DisplayName: displayName,
-		Email:       email,
+		Email:       strings.TrimSpace(email),
 		AvatarColor: avatarColor,
 		CreatedAt:   time.Now().UTC(),
 		LastActive:  time.Now().UTC(),
@@ -1037,7 +1043,7 @@ func (s *postgresStore) RegisterAccount(ctx context.Context, username, email, pa
 	return acc, nil
 }
 
-func (s *postgresStore) LoginAccount(ctx context.Context, usernameOrEmail, passwordHash, anonUID string) (*UserAccount, error) {
+func (s *postgresStore) LoginAccount(ctx context.Context, usernameOrEmail, password, anonUID string) (*UserAccount, error) {
 	var acc UserAccount
 	var storedHash string
 	key := strings.TrimSpace(usernameOrEmail)
@@ -1049,13 +1055,16 @@ func (s *postgresStore) LoginAccount(ctx context.Context, usernameOrEmail, passw
 		LIMIT 1
 	`, key).Scan(&acc.UID, &acc.Username, &acc.Email, &storedHash, &acc.DisplayName, &acc.AvatarColor, &acc.CreatedAt, &acc.LastActive)
 
-	if err != nil || !verifyStoredPassword(storedHash, passwordHash) {
+	if err != nil || !verifyStoredPassword(storedHash, password) {
 		return nil, errors.New("invalid credentials")
 	}
 
 	if needsPasswordUpgrade(storedHash) {
-		upgradedHash := saltPasswordHash(passwordHash)
-		_, _ = s.pool.Exec(ctx, `UPDATE user_accounts SET password_hash = $2, last_active = CURRENT_TIMESTAMP WHERE uid = $1`, acc.UID, upgradedHash)
+		if upgradedHash, err2 := hashPassword(password); err2 == nil {
+			_, _ = s.pool.Exec(ctx, `UPDATE user_accounts SET password_hash = $2, last_active = CURRENT_TIMESTAMP WHERE uid = $1`, acc.UID, upgradedHash)
+		} else {
+			_, _ = s.pool.Exec(ctx, `UPDATE user_accounts SET last_active = CURRENT_TIMESTAMP WHERE uid = $1`, acc.UID)
+		}
 	} else {
 		_, _ = s.pool.Exec(ctx, `UPDATE user_accounts SET last_active = CURRENT_TIMESTAMP WHERE uid = $1`, acc.UID)
 	}
@@ -2182,4 +2191,3 @@ func (s *postgresStore) ListGuardianSeedEntries(ctx context.Context) ([]Guardian
 	}
 	return entries, nil
 }
-

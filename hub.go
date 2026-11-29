@@ -6,6 +6,11 @@ import (
 	"time"
 )
 
+type msgRate struct {
+	count int
+	reset time.Time
+}
+
 // Client represents an active WebSocket connection with presence metadata.
 type Client struct {
 	conn           *safeConn
@@ -21,6 +26,32 @@ type Client struct {
 	WPM            int
 	IsSpectator    bool
 	VerseStartTime time.Time
+
+	rateMu sync.Mutex
+	rates  map[string]msgRate
+}
+
+func (c *Client) allowMsg(kind string, limit int, window time.Duration) bool {
+	if c == nil {
+		return false
+	}
+	c.rateMu.Lock()
+	defer c.rateMu.Unlock()
+	if c.rates == nil {
+		c.rates = make(map[string]msgRate)
+	}
+	now := time.Now()
+	r := c.rates[kind]
+	if now.After(r.reset) {
+		r = msgRate{count: 0, reset: now.Add(window)}
+	}
+	if r.count >= limit {
+		c.rates[kind] = r
+		return false
+	}
+	r.count++
+	c.rates[kind] = r
+	return true
 }
 
 // Hub maintains active client connections, broadcasts presence, ghost cursors, and chat messages.
@@ -405,4 +436,3 @@ func (h *Hub) BroadcastDemonEscaped(trans, book string, chapter, verse int, demo
 		_ = conn.WriteJSON(msg)
 	}
 }
-

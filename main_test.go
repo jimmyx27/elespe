@@ -94,6 +94,14 @@ func TestDatasetsLoaded(t *testing.T) {
 	}
 }
 
+func mustHashPassword(t *testing.T, pw string) string {
+	t.Helper()
+	h, err := hashPassword(pw)
+	if err != nil {
+		t.Fatalf("hashPassword: %v", err)
+	}
+	return h
+}
 func TestLocalStoreProgressAndFeatures(t *testing.T) {
 	tmpDir, err := os.MkdirTemp("", "elespe_test_*")
 	if err != nil {
@@ -394,7 +402,7 @@ func TestAccountRegistrationLoginAndProgressMerge(t *testing.T) {
 	})
 
 	// 2. User registers an account and claims progress
-	acc, err := ls.RegisterAccount(ctx, "brother_david", "david@example.com", hashPassword("sacredpass123"), "David", "#3b82f6", anonUID)
+	acc, err := ls.RegisterAccount(ctx, "brother_david", "david@example.com", mustHashPassword(t, "sacredpass123"), "David", "#3b82f6", anonUID)
 	if err != nil {
 		t.Fatalf("Failed to register account: %v", err)
 	}
@@ -424,7 +432,7 @@ func TestAccountRegistrationLoginAndProgressMerge(t *testing.T) {
 	}
 
 	// 4. Test Login
-	loggedIn, err := ls.LoginAccount(ctx, "brother_david", hashPassword("sacredpass123"), "")
+	loggedIn, err := ls.LoginAccount(ctx, "brother_david", mustHashPassword(t, "sacredpass123"), "")
 	if err != nil || loggedIn.UID != acc.UID {
 		t.Errorf("Login failed: %v", err)
 	}
@@ -439,7 +447,7 @@ func TestAccountRegistrationLoginAndProgressMerge(t *testing.T) {
 	_, _ = ls.AwardBadge(ctx, anon2, Badge{ID: "verse_25", Name: "25 Verses"})
 
 	// Login and merge anon2
-	merged, err := ls.LoginAccount(ctx, "brother_david", hashPassword("sacredpass123"), anon2)
+	merged, err := ls.LoginAccount(ctx, "brother_david", mustHashPassword(t, "sacredpass123"), anon2)
 	if err != nil {
 		t.Fatalf("Login with merge failed: %v", err)
 	}
@@ -3153,20 +3161,26 @@ func TestDemonTaintRighteousnessDebuffAndGloriousMichaelTrail(t *testing.T) {
 	}
 
 	// 5. Test Salted Password Hashing, Legacy Upgrade, and Auth Token Verification
-	preHash := hashPassword("MySacredSecret99")
-	salted1 := saltPasswordHash(preHash)
-	salted2 := saltPasswordHash(preHash)
-	if salted1 == salted2 {
-		t.Errorf("Expected distinct random salts for identical password pre-hashes")
+	legacyPrehash := legacyPrehashV1("MySacredSecret99")
+	legacyV2 := deriveLegacyV2Hash("0123456789abcdef0123456789abcdef", legacyPrehash)
+	bcryptHash, err := hashPassword("MySacredSecret99")
+	if err != nil {
+		t.Fatalf("hashPassword: %v", err)
 	}
-	if !verifyStoredPassword(salted1, preHash) || !verifyStoredPassword(salted2, preHash) {
-		t.Errorf("Expected salted password hashes to verify against pre-hash")
+	if !verifyStoredPassword(bcryptHash, "MySacredSecret99") {
+		t.Errorf("bcrypt hash should verify")
 	}
-	if verifyStoredPassword(salted1, hashPassword("WrongPass")) {
-		t.Errorf("Expected wrong password to fail verification")
+	if verifyStoredPassword(bcryptHash, "WrongPass") {
+		t.Errorf("wrong password should fail")
 	}
-	if !verifyStoredPassword(preHash, preHash) || !needsPasswordUpgrade(preHash) {
-		t.Errorf("Expected legacy v1 hash to verify and flag for v2 upgrade")
+	if needsPasswordUpgrade(bcryptHash) {
+		t.Errorf("bcrypt hash should not need upgrade")
+	}
+	if !verifyStoredPassword(legacyPrehash, "MySacredSecret99") || !needsPasswordUpgrade(legacyPrehash) {
+		t.Errorf("legacy v1 should verify and need upgrade")
+	}
+	if !verifyStoredPassword(legacyV2, "MySacredSecret99") || !needsPasswordUpgrade(legacyV2) {
+		t.Errorf("legacy v2 should verify and need upgrade")
 	}
 	tok := signAuthToken("acc_12345")
 	if !verifyAuthToken("acc_12345", tok) {
@@ -3174,6 +3188,10 @@ func TestDemonTaintRighteousnessDebuffAndGloriousMichaelTrail(t *testing.T) {
 	}
 	if verifyAuthToken("acc_99999", tok) || verifyAuthToken("acc_12345", "invalid") {
 		t.Errorf("Expected forged or mismatched auth token to be rejected")
+	}
+	legacyTok := legacyAuthToken("acc_12345")
+	if !verifyAuthToken("acc_12345", legacyTok) {
+		t.Errorf("Expected legacy token to verify for migration compatibility")
 	}
 
 	// 6. Verify UI Layout: Typing Stage above Companion Dock, Smart Buff Pills, Collapsible Guardian Tabs, and Zen Mode
@@ -3578,7 +3596,3 @@ func TestBugFixesAndSecurityHardening(t *testing.T) {
 		t.Errorf("Expected guest badges (fav_collector) to merge into new account %s", mergedUID)
 	}
 }
-
-
-
-

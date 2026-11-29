@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -20,6 +21,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 const (
@@ -60,17 +63,17 @@ type AdminRuntimeOptions struct {
 	EncounterPeacefulIntroVerses int                    `json:"encounter_peaceful_intro_verses"`
 	GlobalAngelRank              string                 `json:"global_angel_rank"`
 	GlobalAngelWPM               int                    `json:"global_angel_wpm"`
-	MichaelSummonCurrencyType    string                 `json:"michael_summon_currency_type"`    // "book_tokens" (default), "verses_completed", "demons_defeated", "free"
-	MichaelSummonCost            int                    `json:"michael_summon_cost"`             // Default 1 token
-	TokensPerBookCompleted       int                    `json:"tokens_per_book_completed"`       // Default 1 token per completed book
-	TokensPerVersesMilestone     int                    `json:"tokens_per_verses_milestone"`     // Optional: grant 1 token every N verses (0 = disabled)
-	TokensPerDemonDefeated       int                    `json:"tokens_per_demon_defeated"`       // Optional: grant N tokens per wild demon defeated (0 = disabled)
-	GuardianXPPerLetter          int                    `json:"guardian_xp_per_letter"`          // Default 1 XP per letter typed in sync
-	GuardianXPPerWord            int                    `json:"guardian_xp_per_word"`            // Default 5 XP per word completed in sync
-	GuardianXPPerVerse           int                    `json:"guardian_xp_per_verse"`           // Default 25 XP per verse completed alongside Guardian
-	GuardianXPPerBook            int                    `json:"guardian_xp_per_book"`            // Default 250 XP per book completed alongside Guardian
-	PeerAngelSyncDamageBonusPct  int                    `json:"peer_angel_sync_damage_bonus_pct"`// Default +35% damage when in sync with another player's angel
-	PeerAngelSyncXPBonusPct      int                    `json:"peer_angel_sync_xp_bonus_pct"`    // Default +50% Guardian XP when in sync with another player's angel
+	MichaelSummonCurrencyType    string                 `json:"michael_summon_currency_type"`     // "book_tokens" (default), "verses_completed", "demons_defeated", "free"
+	MichaelSummonCost            int                    `json:"michael_summon_cost"`              // Default 1 token
+	TokensPerBookCompleted       int                    `json:"tokens_per_book_completed"`        // Default 1 token per completed book
+	TokensPerVersesMilestone     int                    `json:"tokens_per_verses_milestone"`      // Optional: grant 1 token every N verses (0 = disabled)
+	TokensPerDemonDefeated       int                    `json:"tokens_per_demon_defeated"`        // Optional: grant N tokens per wild demon defeated (0 = disabled)
+	GuardianXPPerLetter          int                    `json:"guardian_xp_per_letter"`           // Default 1 XP per letter typed in sync
+	GuardianXPPerWord            int                    `json:"guardian_xp_per_word"`             // Default 5 XP per word completed in sync
+	GuardianXPPerVerse           int                    `json:"guardian_xp_per_verse"`            // Default 25 XP per verse completed alongside Guardian
+	GuardianXPPerBook            int                    `json:"guardian_xp_per_book"`             // Default 250 XP per book completed alongside Guardian
+	PeerAngelSyncDamageBonusPct  int                    `json:"peer_angel_sync_damage_bonus_pct"` // Default +35% damage when in sync with another player's angel
+	PeerAngelSyncXPBonusPct      int                    `json:"peer_angel_sync_xp_bonus_pct"`     // Default +50% Guardian XP when in sync with another player's angel
 	Devil24_7Rank                string                 `json:"devil_24_7_rank"`
 	Devil24_7Level               int                    `json:"devil_24_7_level"`
 	MandatoryBookIntro           bool                   `json:"mandatory_book_intro"`
@@ -126,17 +129,28 @@ type AdminManager struct {
 	nextAuditID    int
 }
 
-func hashAdminPassword(password string) string {
-	return saltPasswordHash(hashPassword(password))
+func hashAdminPassword(password string) (string, error) {
+	if len(password) < 12 {
+		return "", errors.New("admin password must be at least 12 characters")
+	}
+	b, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
 }
 
 func verifyAdminPassword(storedHash, password string) bool {
 	if storedHash == "" || password == "" {
 		return false
 	}
-	if strings.HasPrefix(storedHash, "v2$") {
-		return verifyStoredPassword(storedHash, hashPassword(password))
+	if strings.HasPrefix(storedHash, "$2a$") || strings.HasPrefix(storedHash, "$2b$") || strings.HasPrefix(storedHash, "$2y$") {
+		return bcrypt.CompareHashAndPassword([]byte(storedHash), []byte(password)) == nil
 	}
+	if strings.HasPrefix(storedHash, "v2$") {
+		return verifyStoredPassword(storedHash, password)
+	}
+	// legacy admin hash
 	salt := "elespe-admin-sanctuary-v1-salt:"
 	sum := sha256.Sum256([]byte(salt + password))
 	legacy := hex.EncodeToString(sum[:])
@@ -256,7 +270,11 @@ func initAdminSystem(configDir string) *AdminManager {
 		envPass = strings.TrimSpace(os.Getenv("ADMIN_TOKEN"))
 	}
 	if envPass != "" {
-		mgr.passwordHash = hashAdminPassword(envPass)
+		if h, err := hashAdminPassword(envPass); err == nil {
+			mgr.passwordHash = h
+		} else {
+			log.Printf("[Admin] ignoring ADMIN_PASSWORD/ADMIN_TOKEN: %v", err)
+		}
 	} else if mgr.passwordHash == "" {
 		passFile := filepath.Join(configDir, "admin_password.txt")
 		defaultPass := ""
@@ -266,9 +284,13 @@ func initAdminSystem(configDir string) *AdminManager {
 			defaultPass = "elespe-" + generateSecureToken(12)
 			_ = os.WriteFile(passFile, []byte(defaultPass+"\n"), 0600)
 		}
-		mgr.passwordHash = hashAdminPassword(defaultPass)
-		_ = mgr.saveStateLocked()
-		log.Printf("[Admin] Initialized admin console at /admin (username: %q, initial password saved to %s; set ADMIN_PASSWORD env var or change in Admin Console -> Security)", mgr.username, passFile)
+		if h, err := hashAdminPassword(defaultPass); err == nil {
+			mgr.passwordHash = h
+			_ = mgr.saveStateLocked()
+			log.Printf("[Admin] Initialized admin console at /admin (username: %q). Initial password written to %s; rotate it and set ADMIN_PASSWORD in production.", mgr.username, passFile)
+		} else {
+			log.Printf("[Admin] failed to hash generated admin password: %v", err)
+		}
 	}
 
 	mgr.applyOptionsToSubsystemsLocked()
@@ -382,7 +404,7 @@ func setAdminSecurityHeaders(w http.ResponseWriter) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
-	w.Header().Set("Content-Security-Policy", "default-src 'self' 'unsafe-inline' data:; frame-ancestors 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 }
 
 func writeAdminJSON(w http.ResponseWriter, status int, payload any) {
@@ -614,8 +636,8 @@ func (m *AdminManager) handleChangePassword(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	if len(req.NewPassword) < 8 {
-		writeAdminJSON(w, http.StatusBadRequest, map[string]any{"error": "New password must be at least 8 characters"})
+	if len(req.NewPassword) < 12 {
+		writeAdminJSON(w, http.StatusBadRequest, map[string]any{"error": "New password must be at least 12 characters"})
 		return
 	}
 
@@ -628,10 +650,15 @@ func (m *AdminManager) handleChangePassword(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	newHash, err := hashAdminPassword(req.NewPassword)
+	if err != nil {
+		writeAdminJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
 	if newU := strings.TrimSpace(req.NewUsername); newU != "" {
 		m.username = newU
 	}
-	m.passwordHash = hashAdminPassword(req.NewPassword)
+	m.passwordHash = newHash
 
 	// Revoke all other sessions except current
 	for tok, s := range m.sessions {
@@ -808,29 +835,29 @@ func (m *AdminManager) handleResetConfig(w http.ResponseWriter, r *http.Request)
 // ---- Analytics, Usage & Store Telemetry ----
 
 type AdminUserRow struct {
-	UID                string    `json:"uid"`
-	Username           string    `json:"username"`
-	DisplayName        string    `json:"display_name"`
-	Email              string    `json:"email"`
-	IsRegistered       bool      `json:"is_registered"`
-	CurrentStreak      int       `json:"current_streak"`
-	LongestStreak      int       `json:"longest_streak"`
-	TotalVersesTyped   int       `json:"total_verses_typed"`
-	TotalCharsTyped    int       `json:"total_chars_typed"`
-	TotalSeconds       int       `json:"total_seconds"`
-	TopWPM             int       `json:"top_wpm"`
-	AvgWPM             int       `json:"avg_wpm"`
-	GuardianLevel      int       `json:"guardian_level"`
-	GuardianPower      int       `json:"guardian_power"`
-	GuardianWards      int       `json:"guardian_wards"`
-	DemonsDefeated     int       `json:"demons_defeated"`
-	SummonTokens       int       `json:"summon_tokens"`
-	PassageBurstDamage int       `json:"passage_burst_damage"`
-	TrackerUnlocked    bool      `json:"tracker_unlocked"`
-	BadgesCount        int       `json:"badges_count"`
-	FavoritesCount     int       `json:"favorites_count"`
-	LastActive         string    `json:"last_active"`
-	IsOnline           bool      `json:"is_online"`
+	UID                string `json:"uid"`
+	Username           string `json:"username"`
+	DisplayName        string `json:"display_name"`
+	Email              string `json:"email"`
+	IsRegistered       bool   `json:"is_registered"`
+	CurrentStreak      int    `json:"current_streak"`
+	LongestStreak      int    `json:"longest_streak"`
+	TotalVersesTyped   int    `json:"total_verses_typed"`
+	TotalCharsTyped    int    `json:"total_chars_typed"`
+	TotalSeconds       int    `json:"total_seconds"`
+	TopWPM             int    `json:"top_wpm"`
+	AvgWPM             int    `json:"avg_wpm"`
+	GuardianLevel      int    `json:"guardian_level"`
+	GuardianPower      int    `json:"guardian_power"`
+	GuardianWards      int    `json:"guardian_wards"`
+	DemonsDefeated     int    `json:"demons_defeated"`
+	SummonTokens       int    `json:"summon_tokens"`
+	PassageBurstDamage int    `json:"passage_burst_damage"`
+	TrackerUnlocked    bool   `json:"tracker_unlocked"`
+	BadgesCount        int    `json:"badges_count"`
+	FavoritesCount     int    `json:"favorites_count"`
+	LastActive         string `json:"last_active"`
+	IsOnline           bool   `json:"is_online"`
 }
 
 type AdminBookUsage struct {

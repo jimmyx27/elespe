@@ -6,10 +6,17 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"log"
 	"os"
 	"strings"
+	"sync"
 	"time"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 // ---- Data Models ----
@@ -262,32 +269,32 @@ type CrowdMetrics struct {
 // ---- Sanctuary & Unlockable Customization Models ----
 
 type SanctuarySettings struct {
-	TextColor    string `json:"text_color"`    // "emerald", "amber", "sapphire", "amethyst", "crimson", "cyan", "gold"
-	FontFamily   string `json:"font_family"`   // "sans", "serif", "mono", "illuminated"
-	CaretAura    string `json:"caret_aura"`    // "default", "halo", "flame", "starlight"
-	AudioProfile string `json:"audio_profile"` // "classic", "typewriter", "chime", "whisper"
-	CelebrateFx  string `json:"celebrate_fx"`  // "confetti", "gold", "feathers", "light"
+	TextColor            string         `json:"text_color"`              // "emerald", "amber", "sapphire", "amethyst", "crimson", "cyan", "gold"
+	FontFamily           string         `json:"font_family"`             // "sans", "serif", "mono", "illuminated"
+	CaretAura            string         `json:"caret_aura"`              // "default", "halo", "flame", "starlight"
+	AudioProfile         string         `json:"audio_profile"`           // "classic", "typewriter", "chime", "whisper"
+	CelebrateFx          string         `json:"celebrate_fx"`            // "confetti", "gold", "feathers", "light"
 	GuardianName         string         `json:"guardian_name,omitempty"` // Custom name for personal guardian angel
 	GuardianPace         int            `json:"guardian_pace,omitempty"` // Offset % from user's WPM (-10 to +10, e.g. +5)
 	GuardianLevel        int            `json:"guardian_level,omitempty"`
 	GuardianXP           int            `json:"guardian_xp,omitempty"`
-	DemonsDefeated       int            `json:"demons_defeated,omitempty"`   // Total wild demons defeated (tracker unlocks at 6)
-	GuardianWards        int            `json:"guardian_wards,omitempty"`    // Mistake absorption shields before reset
-	GuardianPower        int            `json:"guardian_power,omitempty"`        // Holy resonance strike bonus damage
-	GuardianRadiance     int            `json:"guardian_radiance,omitempty"`     // Shroud dissipation rate %
-	PassageBurstDamage   int            `json:"passage_burst_damage,omitempty"`  // Adjustable base burst damage when finishing a passage before a demon
-	TrackerUnlocked      bool           `json:"tracker_unlocked,omitempty"`      // Unlocked after defeating 6 demons in the wild
-	SummonTokens         int            `json:"summon_tokens"`                   // Archangel summon tokens (earned by completing books or configurable milestones)
-	TokensSpent          int            `json:"tokens_spent,omitempty"`          // Total summon tokens spent
-	SyncedLetters        int            `json:"synced_letters,omitempty"`        // Letters completed in sync with Guardian Angel
-	SyncedWords          int            `json:"synced_words,omitempty"`          // Words completed in sync with Guardian Angel
-	SyncedVerses         int            `json:"synced_verses,omitempty"`         // Verses completed alongside Guardian Angel
-	SyncedBooks          int            `json:"synced_books,omitempty"`          // Books completed alongside Guardian Angel
-	GuardianBookName     string         `json:"guardian_book_name,omitempty"`    // Last known or current book of the player's Guardian Angel
-	GuardianChapter      int            `json:"guardian_chapter,omitempty"`      // Last known or current chapter of the player's Guardian Angel
-	GuardianVerse        int            `json:"guardian_verse,omitempty"`        // Last known or current verse of the player's Guardian Angel
-	GuardianWPMLocked    bool           `json:"guardian_wpm_locked,omitempty"`   // Muscle-memory WPM lock state
-	GuardianLockedWPM    int            `json:"guardian_locked_wpm,omitempty"`   // Target locked WPM when GuardianWPMLocked is true
+	DemonsDefeated       int            `json:"demons_defeated,omitempty"`      // Total wild demons defeated (tracker unlocks at 6)
+	GuardianWards        int            `json:"guardian_wards,omitempty"`       // Mistake absorption shields before reset
+	GuardianPower        int            `json:"guardian_power,omitempty"`       // Holy resonance strike bonus damage
+	GuardianRadiance     int            `json:"guardian_radiance,omitempty"`    // Shroud dissipation rate %
+	PassageBurstDamage   int            `json:"passage_burst_damage,omitempty"` // Adjustable base burst damage when finishing a passage before a demon
+	TrackerUnlocked      bool           `json:"tracker_unlocked,omitempty"`     // Unlocked after defeating 6 demons in the wild
+	SummonTokens         int            `json:"summon_tokens"`                  // Archangel summon tokens (earned by completing books or configurable milestones)
+	TokensSpent          int            `json:"tokens_spent,omitempty"`         // Total summon tokens spent
+	SyncedLetters        int            `json:"synced_letters,omitempty"`       // Letters completed in sync with Guardian Angel
+	SyncedWords          int            `json:"synced_words,omitempty"`         // Words completed in sync with Guardian Angel
+	SyncedVerses         int            `json:"synced_verses,omitempty"`        // Verses completed alongside Guardian Angel
+	SyncedBooks          int            `json:"synced_books,omitempty"`         // Books completed alongside Guardian Angel
+	GuardianBookName     string         `json:"guardian_book_name,omitempty"`   // Last known or current book of the player's Guardian Angel
+	GuardianChapter      int            `json:"guardian_chapter,omitempty"`     // Last known or current chapter of the player's Guardian Angel
+	GuardianVerse        int            `json:"guardian_verse,omitempty"`       // Last known or current verse of the player's Guardian Angel
+	GuardianWPMLocked    bool           `json:"guardian_wpm_locked,omitempty"`  // Muscle-memory WPM lock state
+	GuardianLockedWPM    int            `json:"guardian_locked_wpm,omitempty"`  // Target locked WPM when GuardianWPMLocked is true
 	PreferredAngelLevels map[string]int `json:"preferred_angel_levels,omitempty"`
 	PreferredDemonLevels map[string]int `json:"preferred_demon_levels,omitempty"`
 }
@@ -339,19 +346,19 @@ type CustomizationUnlock struct {
 // ---- Heavenly Angel Models ----
 
 type AngelInfo struct {
-	ID          string  `json:"id"`
-	Name        string  `json:"name"`
-	Rank        string  `json:"rank"` // "guardian", "cherub", "seraph", "gabriel", "michael"
-	Title       string  `json:"title"`
-	Description string  `json:"description"`
-	WPM         int     `json:"wpm"`
-	Color       string  `json:"color"`
-	Icon        string  `json:"icon"`
-	BookName    string  `json:"book_name,omitempty"`
-	Chapter     int     `json:"chapter,omitempty"`
-	Verse       int     `json:"verse,omitempty"`
-	CharIndex   int     `json:"char_index,omitempty"`
-	Progress    float64 `json:"progress,omitempty"`
+	ID           string  `json:"id"`
+	Name         string  `json:"name"`
+	Rank         string  `json:"rank"` // "guardian", "cherub", "seraph", "gabriel", "michael"
+	Title        string  `json:"title"`
+	Description  string  `json:"description"`
+	WPM          int     `json:"wpm"`
+	Color        string  `json:"color"`
+	Icon         string  `json:"icon"`
+	BookName     string  `json:"book_name,omitempty"`
+	Chapter      int     `json:"chapter,omitempty"`
+	Verse        int     `json:"verse,omitempty"`
+	CharIndex    int     `json:"char_index,omitempty"`
+	Progress     float64 `json:"progress,omitempty"`
 	IsGuardian   bool    `json:"is_guardian,omitempty"`
 	PaceOffset   int     `json:"pace_offset,omitempty"`
 	WPMLocked    bool    `json:"wpm_locked,omitempty"`
@@ -407,25 +414,25 @@ type DemonInfo struct {
 }
 
 type WildDemon struct {
-	ID          string    `json:"id"`
-	Rank        string    `json:"rank"` // "imp", "fiend", "tormentor", "apollyon"
-	Level       int       `json:"level"`
-	MaxLevel    int       `json:"max_level,omitempty"`
-	Name        string    `json:"name"`
-	Title       string    `json:"title"`
-	Icon        string    `json:"icon"`
-	Color       string    `json:"color"`
-	Translation string    `json:"translation"`
-	BookName    string    `json:"book_name"`
-	Chapter     int       `json:"chapter"`
-	Verse       int       `json:"verse"`
-	Text        string    `json:"text"`
+	ID            string    `json:"id"`
+	Rank          string    `json:"rank"` // "imp", "fiend", "tormentor", "apollyon"
+	Level         int       `json:"level"`
+	MaxLevel      int       `json:"max_level,omitempty"`
+	Name          string    `json:"name"`
+	Title         string    `json:"title"`
+	Icon          string    `json:"icon"`
+	Color         string    `json:"color"`
+	Translation   string    `json:"translation"`
+	BookName      string    `json:"book_name"`
+	Chapter       int       `json:"chapter"`
+	Verse         int       `json:"verse"`
+	Text          string    `json:"text"`
 	WPM           int       `json:"wpm"` // slow methodical pace: 10 - 24 WPM, or fast speed check: 30 - 70 WPM
 	BaseWPM       int       `json:"base_wpm,omitempty"`
-	ChallengeType string    `json:"challenge_type,omitempty"`  // "speed_check" or "precision_check"
-	ChallengeDesc string    `json:"challenge_desc,omitempty"`  // Human-readable challenge description
+	ChallengeType string    `json:"challenge_type,omitempty"` // "speed_check" or "precision_check"
+	ChallengeDesc string    `json:"challenge_desc,omitempty"` // Human-readable challenge description
 	MaxHP         int       `json:"max_hp"`
-	CurrentHP   int       `json:"current_hp"`
+	CurrentHP     int       `json:"current_hp"`
 	EnrageCount   int       `json:"enrage_count"`
 	CharIndex     int       `json:"char_index"`
 	TaintedUpTo   int       `json:"tainted_up_to,omitempty"`
@@ -433,13 +440,13 @@ type WildDemon struct {
 	DebuffStacks  int       `json:"debuff_stacks,omitempty"`
 	AngelicBeacon bool      `json:"angelic_beacon,omitempty"`
 	SpawnedAt     time.Time `json:"spawned_at,omitempty"`
-	LastEvolve  time.Time `json:"last_evolve,omitempty"`
-	AgeMinutes  int       `json:"age_minutes,omitempty"`
-	verseEpoch  int
-	prevBook    string
-	prevChapter int
-	prevVerse   int
-	escapedAt   time.Time
+	LastEvolve    time.Time `json:"last_evolve,omitempty"`
+	AgeMinutes    int       `json:"age_minutes,omitempty"`
+	verseEpoch    int
+	prevBook      string
+	prevChapter   int
+	prevVerse     int
+	escapedAt     time.Time
 }
 
 // ---- Global Celestial & Demonic Boss Raid Models ----
@@ -577,40 +584,40 @@ type Message struct {
 	GlobalCompletions int `json:"global_completions,omitempty"`
 
 	// Sanctuary & Unlockable Customizations
-	Sanctuary *SanctuarySettings   `json:"sanctuary,omitempty"`
+	Sanctuary *SanctuarySettings    `json:"sanctuary,omitempty"`
 	Unlocks   []CustomizationUnlock `json:"unlocks,omitempty"`
-	NewUnlock *CustomizationUnlock `json:"new_unlock,omitempty"`
+	NewUnlock *CustomizationUnlock  `json:"new_unlock,omitempty"`
 
 	// Heavenly Angel Bot & Guardian Sync
-	Angel                 *AngelInfo     `json:"angel,omitempty"`
-	Angels                []AngelInfo    `json:"angels,omitempty"`
-	RoamingGuardians      []AngelInfo    `json:"roaming_guardians,omitempty"`
-	AngelSpeed            int            `json:"angel_speed,omitempty"`
-	AngelRank             string         `json:"angel_rank,omitempty"`
-	AngelLevel            int            `json:"angel_level,omitempty"`
-	GuardianSyncedLetters int                    `json:"guardian_synced_letters,omitempty"`
-	GuardianSyncedWords   int                    `json:"guardian_synced_words,omitempty"`
-	GuardianInSync        bool                   `json:"guardian_in_sync,omitempty"`
-	GuardianWPMLocked     bool                   `json:"guardian_wpm_locked,omitempty"`
-	GuardianLockedWPM     int                    `json:"guardian_locked_wpm,omitempty"`
-	GuardianTrainerState  string                 `json:"guardian_trainer_state,omitempty"`
-	MistakesCount         int                    `json:"mistakes_count,omitempty"`
+	Angel                 *AngelInfo              `json:"angel,omitempty"`
+	Angels                []AngelInfo             `json:"angels,omitempty"`
+	RoamingGuardians      []AngelInfo             `json:"roaming_guardians,omitempty"`
+	AngelSpeed            int                     `json:"angel_speed,omitempty"`
+	AngelRank             string                  `json:"angel_rank,omitempty"`
+	AngelLevel            int                     `json:"angel_level,omitempty"`
+	GuardianSyncedLetters int                     `json:"guardian_synced_letters,omitempty"`
+	GuardianSyncedWords   int                     `json:"guardian_synced_words,omitempty"`
+	GuardianInSync        bool                    `json:"guardian_in_sync,omitempty"`
+	GuardianWPMLocked     bool                    `json:"guardian_wpm_locked,omitempty"`
+	GuardianLockedWPM     int                     `json:"guardian_locked_wpm,omitempty"`
+	GuardianTrainerState  string                  `json:"guardian_trainer_state,omitempty"`
+	MistakesCount         int                     `json:"mistakes_count,omitempty"`
 	BookProgressSync      map[string]BookProgress `json:"book_progress_sync,omitempty"`
-	PeerAngelUID          string                 `json:"peer_angel_uid,omitempty"`
-	PeerAngelInSync       bool           `json:"peer_angel_in_sync,omitempty"`
-	AngelBuff             *AngelSyncBuff `json:"angel_buff,omitempty"`
-	GuardianXPGained      int                    `json:"guardian_xp_gained,omitempty"`
-	GuardianLeveledUp     bool                   `json:"guardian_leveled_up,omitempty"`
-	SummonTokens          int                    `json:"summon_tokens,omitempty"`
-	MichaelTrailActive    bool                   `json:"michael_trail_active,omitempty"`
-	MichaelTrailUpTo      int                    `json:"michael_trail_up_to,omitempty"`
-	AngelTrailUpTo        int                    `json:"angel_trail_up_to,omitempty"`
-	DemonTaintedUpTo      int                    `json:"demon_tainted_up_to,omitempty"`
-	Righteousness         int                    `json:"righteousness,omitempty"`
-	PurifiedLetters       int                    `json:"purified_letters,omitempty"`
-	GoldenTrailLetters    int                    `json:"golden_trail_letters,omitempty"`
-	CapitalizedLetters    int                    `json:"capitalized_letters,omitempty"`
-	OfflineReport         *GuardianOfflineReport `json:"offline_report,omitempty"`
+	PeerAngelUID          string                  `json:"peer_angel_uid,omitempty"`
+	PeerAngelInSync       bool                    `json:"peer_angel_in_sync,omitempty"`
+	AngelBuff             *AngelSyncBuff          `json:"angel_buff,omitempty"`
+	GuardianXPGained      int                     `json:"guardian_xp_gained,omitempty"`
+	GuardianLeveledUp     bool                    `json:"guardian_leveled_up,omitempty"`
+	SummonTokens          int                     `json:"summon_tokens,omitempty"`
+	MichaelTrailActive    bool                    `json:"michael_trail_active,omitempty"`
+	MichaelTrailUpTo      int                     `json:"michael_trail_up_to,omitempty"`
+	AngelTrailUpTo        int                     `json:"angel_trail_up_to,omitempty"`
+	DemonTaintedUpTo      int                     `json:"demon_tainted_up_to,omitempty"`
+	Righteousness         int                     `json:"righteousness,omitempty"`
+	PurifiedLetters       int                     `json:"purified_letters,omitempty"`
+	GoldenTrailLetters    int                     `json:"golden_trail_letters,omitempty"`
+	CapitalizedLetters    int                     `json:"capitalized_letters,omitempty"`
+	OfflineReport         *GuardianOfflineReport  `json:"offline_report,omitempty"`
 
 	// Demonic Adversary
 	Demon                *DemonInfo  `json:"demon,omitempty"`
@@ -627,22 +634,22 @@ type Message struct {
 	IsDemonBoss bool           `json:"is_demon_boss,omitempty"`
 
 	// Wild Roaming Demons & Resonance Combat
-	WildDemon       *WildDemon   `json:"wild_demon,omitempty"`
-	WildDemons      []WildDemon  `json:"wild_demons,omitempty"`
-	TrackerUnlocked bool         `json:"tracker_unlocked,omitempty"`
-	DemonsDefeated  int          `json:"demons_defeated,omitempty"`
-	DemonDefeated   bool         `json:"demon_defeated,omitempty"`
-	HolyWards       int          `json:"holy_wards,omitempty"`
-	DemonID         string       `json:"demon_id,omitempty"`
-	Damage          int          `json:"damage,omitempty"`
-	BurstDamage     int          `json:"burst_damage,omitempty"`
-	SyncStacks      int          `json:"sync_stacks,omitempty"`
-	EncounterChance int          `json:"encounter_chance,omitempty"`
-	IsAmbush        bool         `json:"is_ambush,omitempty"`
-	ActiveDemons    int          `json:"active_demons,omitempty"`
-	MaxDemons       int          `json:"max_demons,omitempty"`
-	Sanctification  int          `json:"sanctification,omitempty"`
-	SwarmEvent      string       `json:"swarm_event,omitempty"`
+	WildDemon       *WildDemon  `json:"wild_demon,omitempty"`
+	WildDemons      []WildDemon `json:"wild_demons,omitempty"`
+	TrackerUnlocked bool        `json:"tracker_unlocked,omitempty"`
+	DemonsDefeated  int         `json:"demons_defeated,omitempty"`
+	DemonDefeated   bool        `json:"demon_defeated,omitempty"`
+	HolyWards       int         `json:"holy_wards,omitempty"`
+	DemonID         string      `json:"demon_id,omitempty"`
+	Damage          int         `json:"damage,omitempty"`
+	BurstDamage     int         `json:"burst_damage,omitempty"`
+	SyncStacks      int         `json:"sync_stacks,omitempty"`
+	EncounterChance int         `json:"encounter_chance,omitempty"`
+	IsAmbush        bool        `json:"is_ambush,omitempty"`
+	ActiveDemons    int         `json:"active_demons,omitempty"`
+	MaxDemons       int         `json:"max_demons,omitempty"`
+	Sanctification  int         `json:"sanctification,omitempty"`
+	SwarmEvent      string      `json:"swarm_event,omitempty"`
 
 	// Voice Mode (Speak the Verse)
 	VoiceMode bool `json:"voice_mode,omitempty"`
@@ -691,8 +698,8 @@ type Store interface {
 	AwardBadge(ctx context.Context, uid string, badge Badge) (bool, error)
 
 	// Identity & Account Linking
-	RegisterAccount(ctx context.Context, username, email, passwordHash, displayName, avatarColor, anonUID string) (*UserAccount, error)
-	LoginAccount(ctx context.Context, usernameOrEmail, passwordHash, anonUID string) (*UserAccount, error)
+	RegisterAccount(ctx context.Context, username, email, password, displayName, avatarColor, anonUID string) (*UserAccount, error)
+	LoginAccount(ctx context.Context, usernameOrEmail, password, anonUID string) (*UserAccount, error)
 	GetAccount(ctx context.Context, uid string) (*UserAccount, error)
 	UpdateProfile(ctx context.Context, uid, displayName, avatarColor string) (*UserAccount, error)
 	MergeUserProgress(ctx context.Context, targetUID, sourceUID string) error
@@ -736,17 +743,16 @@ type Store interface {
 	ListGuardianSeedEntries(ctx context.Context) ([]GuardianSeedEntry, error)
 }
 
-// Password hashing utility using SHA-256 with static application salt (v1 pre-hash)
-func hashPassword(password string) string {
+func legacyPrehashV1(password string) string {
 	salt := "elespe-holy-scripture-salt-v1"
 	hasher := sha256.New()
 	hasher.Write([]byte(salt + password))
 	return hex.EncodeToString(hasher.Sum(nil))
 }
 
-func deriveSaltedPasswordHash(saltHex, inputHash string) string {
+func deriveLegacyV2Hash(saltHex, prehash string) string {
 	mac := hmac.New(sha256.New, []byte("elespe-kdf-v2:"+saltHex))
-	mac.Write([]byte(inputHash))
+	mac.Write([]byte(prehash))
 	digest := mac.Sum(nil)
 	for i := 0; i < 4096; i++ {
 		h := sha256.Sum256(append(digest, []byte(saltHex)...))
@@ -755,45 +761,51 @@ func deriveSaltedPasswordHash(saltHex, inputHash string) string {
 	return "v2$" + saltHex + "$" + hex.EncodeToString(digest)
 }
 
-// saltPasswordHash wraps a pre-hashed password with a unique per-account 16-byte cryptographic random salt and 4096-round stretching.
-func saltPasswordHash(inputHash string) string {
-	if strings.HasPrefix(inputHash, "v2$") {
-		return inputHash
+func hashPassword(password string) (string, error) {
+	if len(password) < 8 {
+		return "", errors.New("password must be at least 8 characters")
 	}
-	rawSalt := make([]byte, 16)
-	if _, err := rand.Read(rawSalt); err != nil {
-		rawSalt = []byte("elespe-fallback1")
+	if len(password) > 256 {
+		return "", errors.New("password too long")
 	}
-	saltHex := hex.EncodeToString(rawSalt)
-	return deriveSaltedPasswordHash(saltHex, inputHash)
+	b, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
 }
 
-// verifyStoredPassword constant-time verifies an input password hash against either a v2 per-account salted hash or a legacy v1 hash.
-func verifyStoredPassword(storedHash, inputHash string) bool {
-	if storedHash == "" || inputHash == "" {
+// verifyStoredPassword verifies bcrypt hashes and upgrades legacy v1/v2 hashes.
+func verifyStoredPassword(storedHash, password string) bool {
+	if storedHash == "" || password == "" {
 		return false
 	}
+	if strings.HasPrefix(storedHash, "$2a$") || strings.HasPrefix(storedHash, "$2b$") || strings.HasPrefix(storedHash, "$2y$") {
+		return bcrypt.CompareHashAndPassword([]byte(storedHash), []byte(password)) == nil
+	}
+	prehash := legacyPrehashV1(password)
 	if strings.HasPrefix(storedHash, "v2$") {
 		parts := strings.Split(storedHash, "$")
 		if len(parts) != 3 {
 			return false
 		}
-		expected := deriveSaltedPasswordHash(parts[1], inputHash)
+		expected := deriveLegacyV2Hash(parts[1], prehash)
 		return subtle.ConstantTimeCompare([]byte(storedHash), []byte(expected)) == 1
 	}
-	return subtle.ConstantTimeCompare([]byte(storedHash), []byte(inputHash)) == 1
+	// legacy v1 was sha256(salt+password) hex
+	return subtle.ConstantTimeCompare([]byte(storedHash), []byte(prehash)) == 1
 }
 
 func needsPasswordUpgrade(storedHash string) bool {
-	return storedHash != "" && !strings.HasPrefix(storedHash, "v2$")
+	if storedHash == "" {
+		return false
+	}
+	return !(strings.HasPrefix(storedHash, "$2a$") || strings.HasPrefix(storedHash, "$2b$") || strings.HasPrefix(storedHash, "$2y$"))
 }
 
 var authSecretKey = func() []byte {
-	if s := os.Getenv("AUTH_SECRET"); s != "" {
+	if s := strings.TrimSpace(os.Getenv("AUTH_SECRET")); s != "" {
 		return []byte(s)
-	}
-	if s := os.Getenv("DATABASE_URL"); s != "" {
-		return []byte("elespe-auth-secret:" + s)
 	}
 	keyPath := ".elespe/auth_secret.key"
 	if raw, err := os.ReadFile(keyPath); err == nil && len(strings.TrimSpace(string(raw))) >= 32 {
@@ -804,10 +816,117 @@ var authSecretKey = func() []byte {
 		secret := hex.EncodeToString(buf)
 		_ = os.MkdirAll(".elespe", 0755)
 		_ = os.WriteFile(keyPath, []byte(secret+"\n"), 0600)
+		log.Printf("Generated AUTH_SECRET at %s; set AUTH_SECRET env var in production for stable deploys", keyPath)
 		return []byte(secret)
 	}
-	return []byte("elespe-default-hmac-session-secret-key-v1")
+	log.Printf("WARNING: using ephemeral AUTH_SECRET; set AUTH_SECRET env var")
+	return []byte(hex.EncodeToString([]byte("elespe-ephemeral-fallback")))
 }()
+
+type authTokenClaims struct {
+	UID   string `json:"uid"`
+	Exp   int64  `json:"exp"`
+	Iat   int64  `json:"iat"`
+	Nonce string `json:"n"`
+}
+
+const authTokenTTL = 30 * 24 * time.Hour
+
+var revokedAuthTokens sync.Map // tokenHash -> expUnix
+
+func signAuthToken(uid string) string {
+	if uid == "" {
+		return ""
+	}
+	now := time.Now().UTC()
+	nonceBuf := make([]byte, 8)
+	_, _ = rand.Read(nonceBuf)
+	claims := authTokenClaims{UID: uid, Iat: now.Unix(), Exp: now.Add(authTokenTTL).Unix(), Nonce: hex.EncodeToString(nonceBuf)}
+	payload, err := json.Marshal(claims)
+	if err != nil {
+		return ""
+	}
+	pEnc := base64.RawURLEncoding.EncodeToString(payload)
+	mac := hmac.New(sha256.New, authSecretKey)
+	mac.Write([]byte(pEnc))
+	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	return "v1." + pEnc + "." + sig
+}
+
+func authTokenHash(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+func legacyAuthToken(uid string) string {
+	mac := hmac.New(sha256.New, authSecretKey)
+	mac.Write([]byte(uid))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func verifyAuthToken(uid, token string) bool {
+	if uid == "" || token == "" {
+		return false
+	}
+	if claims, ok := parseAuthToken(token); ok {
+		return claims.UID == uid
+	}
+	// Legacy permanent token format: hex HMAC(uid)
+	if !strings.HasPrefix(token, "v1.") {
+		expected := legacyAuthToken(uid)
+		return subtle.ConstantTimeCompare([]byte(expected), []byte(token)) == 1
+	}
+	return false
+}
+
+func parseAuthToken(token string) (*authTokenClaims, bool) {
+	if token == "" {
+		return nil, false
+	}
+	if !strings.HasPrefix(token, "v1.") {
+		return nil, false
+	}
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return nil, false
+	}
+	pEnc := parts[1]
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		return nil, false
+	}
+	mac := hmac.New(sha256.New, authSecretKey)
+	mac.Write([]byte(pEnc))
+	expected := mac.Sum(nil)
+	if !hmac.Equal(sig, expected) {
+		return nil, false
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(pEnc)
+	if err != nil {
+		return nil, false
+	}
+	var claims authTokenClaims
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return nil, false
+	}
+	if claims.UID == "" || claims.Exp <= time.Now().Unix() {
+		return nil, false
+	}
+	if exp, ok := revokedAuthTokens.Load(authTokenHash(token)); ok {
+		if expInt, ok2 := exp.(int64); ok2 && time.Now().Unix() <= expInt {
+			return nil, false
+		}
+	}
+	return &claims, true
+}
+
+func revokeAuthToken(token string) {
+	claims, ok := parseAuthToken(token)
+	if !ok {
+		return
+	}
+	revokedAuthTokens.Store(authTokenHash(token), claims.Exp)
+}
 
 func sanitizeHexColor(c string) string {
 	c = strings.TrimSpace(c)
@@ -824,23 +943,6 @@ func sanitizeHexColor(c string) string {
 		}
 	}
 	return c
-}
-
-func signAuthToken(uid string) string {
-	if uid == "" {
-		return ""
-	}
-	mac := hmac.New(sha256.New, authSecretKey)
-	mac.Write([]byte(uid))
-	return hex.EncodeToString(mac.Sum(nil))
-}
-
-func verifyAuthToken(uid, token string) bool {
-	if uid == "" || token == "" {
-		return false
-	}
-	expected := signAuthToken(uid)
-	return subtle.ConstantTimeCompare([]byte(expected), []byte(token)) == 1
 }
 
 func clampInt(val, minVal, maxVal int) int {

@@ -1169,11 +1169,20 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 		// ---- Identity & Account Messages ----
 		case "auth_register":
+			if !client.allowMsg("auth", 5, time.Minute) {
+				_ = conn.WriteJSON(Message{Type: "auth_error", Content: "Too many auth attempts. Please wait and try again."})
+				continue
+			}
 			anonToMerge := strings.TrimSpace(msg.AnonUID)
 			if (anonToMerge == "" || strings.HasPrefix(anonToMerge, "acc_")) && initialGuestUID != "" {
 				anonToMerge = initialGuestUID
 			}
-			acc, err := activeStore.RegisterAccount(ctx, msg.Username, msg.Email, hashPassword(msg.Password), msg.Content, sanitizeHexColor(msg.Color), anonToMerge)
+			pwHash, pwErr := hashPassword(msg.Password)
+			if pwErr != nil {
+				_ = conn.WriteJSON(Message{Type: "auth_error", Content: pwErr.Error()})
+				continue
+			}
+			acc, err := activeStore.RegisterAccount(ctx, msg.Username, msg.Email, pwHash, msg.Content, sanitizeHexColor(msg.Color), anonToMerge)
 			if err != nil {
 				_ = conn.WriteJSON(Message{Type: "auth_error", Content: err.Error()})
 				continue
@@ -1192,13 +1201,17 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			syncUserStateAfterAuth()
 
 		case "auth_login":
+			if !client.allowMsg("auth", 8, time.Minute) {
+				_ = conn.WriteJSON(Message{Type: "auth_error", Content: "Too many auth attempts. Please wait and try again."})
+				continue
+			}
 			anonToMerge := strings.TrimSpace(msg.AnonUID)
 			if (anonToMerge == "" || strings.HasPrefix(anonToMerge, "acc_")) && initialGuestUID != "" {
 				anonToMerge = initialGuestUID
 			}
-			acc, err := activeStore.LoginAccount(ctx, msg.Username, hashPassword(msg.Password), anonToMerge)
+			acc, err := activeStore.LoginAccount(ctx, msg.Username, msg.Password, anonToMerge)
 			if err != nil {
-				_ = conn.WriteJSON(Message{Type: "auth_error", Content: err.Error()})
+				_ = conn.WriteJSON(Message{Type: "auth_error", Content: "invalid credentials"})
 				continue
 			}
 			if activeAngelMgr != nil && uid != acc.UID {
@@ -1215,6 +1228,9 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			syncUserStateAfterAuth()
 
 		case "update_profile":
+			if !client.allowMsg("profile", 10, time.Minute) {
+				continue
+			}
 			acc, err := activeStore.UpdateProfile(ctx, uid, msg.Content, sanitizeHexColor(msg.Color))
 			if err == nil {
 				client.DisplayName = acc.DisplayName
@@ -1226,6 +1242,9 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			}
 
 		case "claim_progress":
+			if !client.allowMsg("claim", 5, time.Minute) {
+				continue
+			}
 			if msg.AnonUID != "" && msg.AnonUID != uid && !strings.HasPrefix(msg.AnonUID, "acc_") {
 				if msg.AnonUID == initialGuestUID || verifyAuthToken(msg.AnonUID, msg.AuthToken) || (activeHub == nil || !activeHub.IsUserConnected(msg.AnonUID)) {
 					_ = activeStore.MergeUserProgress(ctx, uid, msg.AnonUID)
@@ -1321,12 +1340,17 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				gInfo = activeAngelMgr.SetGuardianWPMLock(uid, locked, targetWPM)
 			}
 			_ = conn.WriteJSON(Message{
-				Type:                 "guardian_trainer_update",
-				Sanctuary:            customs,
-				Angel:                gInfo,
-				GuardianWPMLocked:    locked,
-				GuardianLockedWPM:    targetWPM,
-				GuardianTrainerState: func() string { if locked { return "locked" }; return "in_cadence" }(),
+				Type:              "guardian_trainer_update",
+				Sanctuary:         customs,
+				Angel:             gInfo,
+				GuardianWPMLocked: locked,
+				GuardianLockedWPM: targetWPM,
+				GuardianTrainerState: func() string {
+					if locked {
+						return "locked"
+					}
+					return "in_cadence"
+				}(),
 			})
 
 		case "toggle_spectator":
@@ -1353,6 +1377,10 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			})
 
 		case "add_comment":
+			if !client.allowMsg("comment", 12, time.Minute) {
+				_ = conn.WriteJSON(Message{Type: "wrong", Content: "Comment rate limit reached. Please wait."})
+				continue
+			}
 			bName := msg.Book
 			if bName == "" {
 				bName = selectedBook
@@ -1362,6 +1390,11 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			if msg.Verse != nil {
 				chNum = msg.Verse.Chapter
 				vNum = msg.Verse.Verse
+			}
+			content := strings.TrimSpace(cleanVerseText(msg.Content))
+			if content == "" || len([]rune(content)) > 1200 {
+				_ = conn.WriteJSON(Message{Type: "wrong", Content: "Comment must be 1-1200 characters."})
+				continue
 			}
 			newCmt := VerseComment{
 				UID:         uid,
@@ -1373,7 +1406,7 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				Chapter:     chNum,
 				Verse:       vNum,
 				PromptType:  msg.PromptType,
-				Content:     cleanVerseText(msg.Content),
+				Content:     content,
 				IsPrivate:   msg.IsPrivate,
 				ParentID:    msg.ParentID,
 			}
@@ -1411,8 +1444,12 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			})
 
 		case "chat_message":
+			if !client.allowMsg("chat", 20, time.Minute) {
+				_ = conn.WriteJSON(Message{Type: "wrong", Content: "Chat rate limit reached. Please wait."})
+				continue
+			}
 			text := strings.TrimSpace(msg.Content)
-			if text != "" && len(text) <= 500 {
+			if text != "" && len([]rune(text)) <= 500 {
 				chName := msg.Channel
 				if chName == "" {
 					chName = "global"

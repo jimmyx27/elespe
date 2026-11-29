@@ -477,7 +477,7 @@ func (s *localStore) AwardBadge(ctx context.Context, uid string, badge Badge) (b
 
 // ---- Accounts & Identity Implementation ----
 
-func (s *localStore) RegisterAccount(ctx context.Context, username, email, passwordHash, displayName, avatarColor, anonUID string) (*UserAccount, error) {
+func (s *localStore) RegisterAccount(ctx context.Context, username, email, password, displayName, avatarColor, anonUID string) (*UserAccount, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -485,8 +485,10 @@ func (s *localStore) RegisterAccount(ctx context.Context, username, email, passw
 	if username == "" {
 		return nil, errors.New("username cannot be empty")
 	}
+	if len(username) > 40 {
+		return nil, errors.New("username too long")
+	}
 
-	// Check existing username
 	for _, acc := range s.data.Accounts {
 		if strings.EqualFold(acc.Username, username) {
 			return nil, errors.New("username already taken")
@@ -499,21 +501,24 @@ func (s *localStore) RegisterAccount(ctx context.Context, username, email, passw
 	if avatarColor == "" {
 		avatarColor = "#8b5cf6"
 	}
+	pwHash, err := hashPassword(password)
+	if err != nil {
+		return nil, err
+	}
 
 	accountUID := "acc_" + username
 	acc := &UserAccount{
 		UID:          accountUID,
 		Username:     username,
 		DisplayName:  displayName,
-		Email:        email,
-		PasswordHash: saltPasswordHash(passwordHash),
+		Email:        strings.TrimSpace(email),
+		PasswordHash: pwHash,
 		AvatarColor:  avatarColor,
 		CreatedAt:    time.Now().UTC(),
 		LastActive:   time.Now().UTC(),
 	}
 	s.data.Accounts[accountUID] = acc
 
-	// Claim/merge progress from anonymous UID if present
 	if anonUID != "" && anonUID != accountUID && !strings.HasPrefix(anonUID, "acc_") {
 		s.mergeUserProgressLocked(accountUID, anonUID)
 	}
@@ -524,7 +529,7 @@ func (s *localStore) RegisterAccount(ctx context.Context, username, email, passw
 	return acc, nil
 }
 
-func (s *localStore) LoginAccount(ctx context.Context, usernameOrEmail, passwordHash, anonUID string) (*UserAccount, error) {
+func (s *localStore) LoginAccount(ctx context.Context, usernameOrEmail, password, anonUID string) (*UserAccount, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -532,24 +537,24 @@ func (s *localStore) LoginAccount(ctx context.Context, usernameOrEmail, password
 	var found *UserAccount
 	for _, acc := range s.data.Accounts {
 		if strings.EqualFold(acc.Username, key) || (acc.Email != "" && strings.EqualFold(acc.Email, key)) {
-			if verifyStoredPassword(acc.PasswordHash, passwordHash) {
+			if verifyStoredPassword(acc.PasswordHash, password) {
 				if needsPasswordUpgrade(acc.PasswordHash) {
-					acc.PasswordHash = saltPasswordHash(passwordHash)
+					if upgraded, err := hashPassword(password); err == nil {
+						acc.PasswordHash = upgraded
+					}
 				}
 				found = acc
 				break
 			}
-			return nil, errors.New("invalid password")
+			return nil, errors.New("invalid credentials")
 		}
 	}
 
 	if found == nil {
-		return nil, errors.New("account not found")
+		return nil, errors.New("invalid credentials")
 	}
 
 	found.LastActive = time.Now().UTC()
-
-	// Merge progress non-destructively
 	if anonUID != "" && anonUID != found.UID && !strings.HasPrefix(anonUID, "acc_") {
 		s.mergeUserProgressLocked(found.UID, anonUID)
 	}
@@ -578,10 +583,10 @@ func (s *localStore) UpdateProfile(ctx context.Context, uid, displayName, avatar
 	acc, ok := s.data.Accounts[uid]
 	if !ok {
 		acc = &UserAccount{
-			UID:         uid,
-			Username:    "user_" + uid[:min(len(uid), 6)],
-			CreatedAt:   time.Now().UTC(),
-			LastActive:  time.Now().UTC(),
+			UID:        uid,
+			Username:   "user_" + uid[:min(len(uid), 6)],
+			CreatedAt:  time.Now().UTC(),
+			LastActive: time.Now().UTC(),
 		}
 		s.data.Accounts[uid] = acc
 	}
@@ -1730,4 +1735,3 @@ func (s *localStore) ListGuardianSeedEntries(ctx context.Context) ([]GuardianSee
 	}
 	return entries, nil
 }
-

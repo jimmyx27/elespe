@@ -1169,8 +1169,25 @@
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;");
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
     }
+    function sanitizeColor(c) {
+      const s = String(c||"").trim();
+      return /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(s) ? s : "#6366f1";
+    }
+    function el(tag, attrs={}, children=[]) {
+      const n = document.createElement(tag);
+      for (const [k,v] of Object.entries(attrs||{})) {
+        if (k === "class") n.className = v;
+        else if (k === "text") n.textContent = v ?? "";
+        else if (k.startsWith("on") && typeof v === "function") n.addEventListener(k.slice(2).toLowerCase(), v);
+        else n.setAttribute(k, v);
+      }
+      for (const c of [].concat(children)) { if (c==null) continue; n.appendChild(typeof c==="string"?document.createTextNode(c):c); }
+      return n;
+    }
+    function setChildren(id, nodes){ const h=document.getElementById(id); h.replaceChildren(...(nodes||[])); }
 
     function showAdminToast(msg, isError = false) {
       const el = document.getElementById("adminToast");
@@ -1259,69 +1276,27 @@
         { label: "Community Reflections", val: an.total_comments || 0, sub: `${an.flagged_comments_count || 0} flagged · ${an.total_chat_messages || 0} chat msgs` },
         { label: "Favorites & Badges", val: `${an.total_favorites || 0} / ${an.total_badges_awarded || 0}`, sub: `${an.total_daily_races || 0} daily race entries` }
       ];
-      document.getElementById("overviewKpiGrid").innerHTML = kpis.map((k) => `
-        <div class="kpi-card">
-          <div class="kpi-label">${escapeHtml(k.label)}</div>
-          <div class="kpi-val">${escapeHtml(k.val)}</div>
-          <div class="kpi-sub">${escapeHtml(k.sub)}</div>
-        </div>
-      `).join("");
+      setChildren("overviewKpiGrid", kpis.map(k => el("div",{class:"kpi-card"},[el("div",{class:"kpi-label",text:k.label}),el("div",{class:"kpi-val",text:String(k.val)}),el("div",{class:"kpi-sub",text:k.sub})])));
 
       // Daily Trend
       const trendRows = (an.daily_trend || []).slice().reverse();
-      document.getElementById("dailyTrendBody").innerHTML = trendRows.map((r) => `
-        <tr>
-          <td><b>${escapeHtml(r.date)}</b></td>
-          <td>${r.sessions}</td>
-          <td>${(r.chars || 0).toLocaleString()}</td>
-          <td>${r.avg_wpm} WPM</td>
-        </tr>
-      `).join("") || `<tr><td colspan="4" style="color:var(--muted);">No sessions recorded yet</td></tr>`;
+      document.getElementById("dailyTrendBody").replaceChildren(...(trendRows.length?trendRows.map(r=>el("tr",{},[el("td",{},[el("b",{text:r.date||""})]),el("td",{text:String(r.sessions??0)}),el("td",{text:(r.chars||0).toLocaleString()}),el("td",{text:`${r.avg_wpm||0} WPM`})])):[el("tr",{},[el("td",{colspan:"4",style:"color:var(--muted)",text:"No sessions recorded yet"})])]));
 
       // Translations breakdown
       const trMap = an.translations_breakdown || {};
-      const trEntries = Object.entries(trMap).sort((a, b) => b[1] - a[1]);
-      document.getElementById("translationsBreakdownBox").innerHTML = trEntries.length
-        ? trEntries.map(([tr, cnt]) => `
-            <span class="badge" style="background:rgba(99,102,241,0.2); border:1px solid rgba(99,102,241,0.45); color:#c7d2fe; padding:0.35rem 0.7rem; font-size:0.78rem;">
-              ${escapeHtml(tr.toUpperCase())}: <b>${cnt}</b>
-            </span>
-          `).join("")
-        : `<span style="color:var(--muted); font-size:0.8rem;">No session translation data yet</span>`;
+      const trEntries = Object.entries(trMap).sort((a,b)=>b[1]-a[1]);
+      setChildren("translationsBreakdownBox", trEntries.length ? trEntries.map(([tr,cnt])=>{const b=el("span",{class:"badge",style:"background:rgba(99,102,241,0.2); border:1px solid rgba(99,102,241,0.45); color:#c7d2fe; padding:0.35rem 0.7rem; font-size:0.78rem;"}); b.append(document.createTextNode(String(tr).toUpperCase()+": "), el("b",{text:String(cnt)})); return b;}) : [el("span",{style:"color:var(--muted); font-size:0.8rem;",text:"No session translation data yet"})]);
 
       // WPM distribution
       const wpmDist = an.wpm_distribution || {};
       const maxBucket = Math.max(1, ...Object.values(wpmDist));
-      document.getElementById("wpmDistributionBox").innerHTML = Object.entries(wpmDist).map(([bucket, count]) => {
-        const pct = Math.round((count / maxBucket) * 100);
-        return `
-          <div style="display:flex; align-items:center; gap:0.6rem; font-size:0.78rem;">
-            <span style="width:95px; color:var(--muted); font-weight:600;">${escapeHtml(bucket)}</span>
-            <div style="flex:1; height:8px; background:rgba(255,255,255,0.06); border-radius:999px; overflow:hidden;">
-              <div style="width:${pct}%; height:100%; background:linear-gradient(90deg, #6366f1, #38bdf8);"></div>
-            </div>
-            <span style="width:40px; text-align:right; font-weight:700;">${count}</span>
-          </div>
-        `;
-      }).join("");
+      setChildren("wpmDistributionBox", Object.entries(wpmDist).map(([bucket,count])=>{const pct=Math.round((count/maxBucket)*100); return el("div",{style:"display:flex; align-items:center; gap:0.6rem; font-size:0.78rem;"},[el("span",{style:"width:95px; color:var(--muted); font-weight:600;",text:bucket}),el("div",{style:"flex:1; height:8px; background:rgba(255,255,255,0.06); border-radius:999px; overflow:hidden;"},[el("div",{style:`width:${pct}%; height:100%; background:linear-gradient(90deg, #6366f1, #38bdf8);`})]),el("span",{style:"width:40px; text-align:right; font-weight:700;",text:String(count)})]);}));
 
       // Top Books
-      document.getElementById("topBooksBody").innerHTML = (an.top_books || []).map((b) => `
-        <tr>
-          <td><b>${escapeHtml(b.book_name)}</b></td>
-          <td>${b.sessions}</td>
-          <td>${(b.chars || 0).toLocaleString()}</td>
-          <td>${b.avg_wpm} WPM</td>
-        </tr>
-      `).join("") || `<tr><td colspan="4" style="color:var(--muted);">No book sessions yet</td></tr>`;
+      document.getElementById("topBooksBody").replaceChildren(...(((an.top_books||[]).length)?(an.top_books||[]).map(b=>el("tr",{},[el("td",{},[el("b",{text:b.book_name||""})]),el("td",{text:String(b.sessions||0)}),el("td",{text:(b.chars||0).toLocaleString()}),el("td",{text:`${b.avg_wpm||0} WPM`})])):[el("tr",{},[el("td",{colspan:"4",style:"color:var(--muted)",text:"No book sessions yet"})])]));
 
       // Top Verses
-      document.getElementById("topVersesBody").innerHTML = (an.top_verses || []).map((v) => `
-        <tr>
-          <td><code>${escapeHtml(v.key)}</code></td>
-          <td><b>${v.completions}×</b></td>
-        </tr>
-      `).join("") || `<tr><td colspan="2" style="color:var(--muted);">No verse completions yet</td></tr>`;
+      document.getElementById("topVersesBody").replaceChildren(...(((an.top_verses||[]).length)?(an.top_verses||[]).map(v=>el("tr",{},[el("td",{},[el("code",{text:v.key||""})]),el("td",{},[el("b",{text:`${v.completions||0}×`})])])):[el("tr",{},[el("td",{colspan:"2",style:"color:var(--muted)",text:"No verse completions yet"})])]));
 
       // 2. Populate Parameters Form (only if not dirty or forced)
       if (!paramsDirty || forcePopulateParams) {
@@ -1346,49 +1321,48 @@
 
       const wildDemons = dbg.wild_demons || [];
       document.getElementById("wildDemonsCountLabel").textContent = wildDemons.length;
-      document.getElementById("wildDemonsTableBody").innerHTML = wildDemons.slice(0, 100).map((d) => `
-        <tr>
-          <td><code>${escapeHtml(d.id)}</code></td>
-          <td><b>${escapeHtml(d.icon || "😈")} ${escapeHtml(d.name)}</b><br/><span style="font-size:0.72rem; color:var(--muted);">${escapeHtml(d.title)}</span></td>
-          <td><span class="badge" style="background:rgba(239,68,68,0.2); color:#fca5a5;">${escapeHtml(d.rank)} Lv.${d.level}</span></td>
-          <td><b>${escapeHtml(d.book_name)} ${d.chapter}:${d.verse}</b></td>
-          <td>${d.char_index}</td>
-          <td>${d.wpm} WPM <span style="color:var(--muted);">(${d.base_wpm || d.wpm})</span></td>
-          <td><b>${d.current_hp}</b> / ${d.max_hp}</td>
-          <td>${d.enrage_count || 0}×</td>
-          <td style="white-space:nowrap;">
-            <button class="btn btn-sm btn-ghost" onclick="runAdminAction({action:'advance_demon', demon_id:'${escapeHtml(d.id)}'})" title="Advance to next verse">⏭ Next</button>
-            <button class="btn btn-sm btn-warning" onclick="runAdminAction({action:'respawn_demon', demon_id:'${escapeHtml(d.id)}'})" title="Respawn & relocate">🔄</button>
-            <button class="btn btn-sm btn-danger" onclick="runAdminAction({action:'slay_demon', demon_id:'${escapeHtml(d.id)}'})" title="Smite demon">⚡ Slay</button>
-          </td>
-        </tr>
-      `).join("") || `<tr><td colspan="9" style="color:var(--muted);">No active wild demons roaming</td></tr>`;
+      const wdBody=document.getElementById("wildDemonsTableBody");
+      wdBody.replaceChildren(...(wildDemons.slice(0,100).length ? wildDemons.slice(0,100).map(d => {
+        const tr=el("tr");
+        const nameTd=el("td"); nameTd.append(el("b",{text:`${d.icon||"😈"} ${d.name||""}`}), el("br"), el("span",{style:"font-size:0.72rem; color:var(--muted);",text:d.title||""}));
+        const rankTd=el("td"); rankTd.append(el("span",{class:"badge",style:"background:rgba(239,68,68,0.2); color:#fca5a5;",text:`${d.rank||""} Lv.${d.level||0}`}));
+        const wpmTd=el("td"); wpmTd.append(document.createTextNode(`${d.wpm||0} WPM `), el("span",{style:"color:var(--muted);",text:`(${d.base_wpm||d.wpm||0})`}));
+        const hpTd=el("td"); hpTd.append(el("b",{text:String(d.current_hp??0)}), document.createTextNode(` / ${d.max_hp??0}`));
+        const actTd=el("td",{style:"white-space:nowrap;"});
+        actTd.append(
+          el("button",{class:"btn btn-sm btn-ghost",title:"Advance to next verse",text:"⏭ Next",onclick:()=>runAdminAction({action:'advance_demon',demon_id:d.id||""})}),
+          document.createTextNode(" "),
+          el("button",{class:"btn btn-sm btn-warning",title:"Respawn & relocate",text:"🔄",onclick:()=>runAdminAction({action:'respawn_demon',demon_id:d.id||""})}),
+          document.createTextNode(" "),
+          el("button",{class:"btn btn-sm btn-danger",title:"Smite demon",text:"⚡ Slay",onclick:()=>runAdminAction({action:'slay_demon',demon_id:d.id||""})}),
+        );
+        tr.append(el("td",{},[el("code",{text:d.id||""})]), nameTd, rankTd, el("td",{},[el("b",{text:`${d.book_name||""} ${d.chapter||0}:${d.verse||0}`})]), el("td",{text:String(d.char_index||0)}), wpmTd, hpTd, el("td",{text:`${d.enrage_count||0}×`}), actTd);
+        return tr;
+      }) : [el("tr",{},[el("td",{colspan:"9",style:"color:var(--muted)",text:"No active wild demons roaming"})])]));
 
       // 4. Users & Moderation
       renderUsersTable(an.users || []);
 
-      document.getElementById("commentsTableBody").innerHTML = (an.recent_comments || []).map((c) => `
-        <tr>
-          <td>#${c.id}</td>
-          <td><b>${escapeHtml(c.display_name)}</b> ${c.flagged ? '<span class="badge" style="background:#ef4444;color:#fff;">FLAGGED</span>' : ''}</td>
-          <td>${escapeHtml(c.book_name)} ${c.chapter}:${c.verse}</td>
-          <td>${escapeHtml(c.content)}</td>
-          <td style="white-space:nowrap;">
-            ${c.flagged ? `<button class="btn btn-sm btn-ghost" onclick="runAdminAction({action:'unflag_comment', comment_id:${c.id}})">✓ Unflag</button>` : ''}
-            <button class="btn btn-sm btn-danger" onclick="runAdminAction({action:'delete_comment', comment_id:${c.id}})">🗑️ Delete</button>
-          </td>
-        </tr>
-      `).join("") || `<tr><td colspan="5" style="color:var(--muted);">No comments recorded</td></tr>`;
+      const cBody=document.getElementById("commentsTableBody");
+      cBody.replaceChildren(...(((an.recent_comments||[]).length)?(an.recent_comments||[]).map(c=>{
+        const tr=el("tr");
+        const userTd=el("td"); userTd.append(el("b",{text:c.display_name||""}));
+        if(c.flagged){ userTd.append(document.createTextNode(" "), el("span",{class:"badge",style:"background:#ef4444;color:#fff;",text:"FLAGGED"})); }
+        const actTd=el("td",{style:"white-space:nowrap;"});
+        if(c.flagged){ actTd.append(el("button",{class:"btn btn-sm btn-ghost",text:"✓ Unflag",onclick:()=>runAdminAction({action:'unflag_comment',comment_id:c.id})}), document.createTextNode(" ")); }
+        actTd.append(el("button",{class:"btn btn-sm btn-danger",text:"🗑️ Delete",onclick:()=>runAdminAction({action:'delete_comment',comment_id:c.id})}));
+        tr.append(el("td",{text:`#${c.id}`}), userTd, el("td",{text:`${c.book_name||""} ${c.chapter||0}:${c.verse||0}`}), el("td",{text:c.content||""}), actTd);
+        return tr;
+      }):[el("tr",{},[el("td",{colspan:"5",style:"color:var(--muted)",text:"No comments recorded"})])]));
 
-      document.getElementById("chatTableBody").innerHTML = (an.recent_chat || []).map((c) => `
-        <tr>
-          <td>#${c.id}</td>
-          <td><span class="badge" style="background:rgba(255,255,255,0.08);">${escapeHtml(c.channel)}</span></td>
-          <td><b>${escapeHtml(c.display_name)}</b></td>
-          <td>${escapeHtml(c.content)}</td>
-          <td><button class="btn btn-sm btn-danger" onclick="runAdminAction({action:'delete_chat', chat_id:${c.id}})">🗑️</button></td>
-        </tr>
-      `).join("") || `<tr><td colspan="5" style="color:var(--muted);">No chat messages recorded</td></tr>`;
+
+      const chatBody=document.getElementById("chatTableBody");
+      chatBody.replaceChildren(...(((an.recent_chat||[]).length)?(an.recent_chat||[]).map(c=>{
+        const tr=el("tr");
+        tr.append(el("td",{text:`#${c.id}`}), el("td",{},[el("span",{class:"badge",style:"background:rgba(255,255,255,0.08);",text:c.channel||""})]), el("td",{},[el("b",{text:c.display_name||""})]), el("td",{text:c.content||""}), el("td",{},[el("button",{class:"btn btn-sm btn-danger",text:"🗑️",onclick:()=>runAdminAction({action:'delete_chat',chat_id:c.id})})]));
+        return tr;
+      }):[el("tr",{},[el("td",{colspan:"5",style:"color:var(--muted)",text:"No chat messages recorded"})])]));
+
 
       // 5. Debug & Telemetry
       const dbgCards = [
@@ -1401,60 +1375,37 @@
         { label: "Big Mike Status", val: dbg.global_angel ? `${dbg.global_angel.book_name} ${dbg.global_angel.chapter}:${dbg.global_angel.verse}` : "Idle", sub: dbg.global_angel ? `Char ${dbg.global_angel.char_index} · ${dbg.global_angel.wpm} WPM` : "" },
         { label: "24/7 Adversary & Spawn", val: `${dbg.devil_24_7_verses_count || 0} verses`, sub: `At ${dbg.devil_24_7_location || "—"} · Spawn Pulse: ${dbg.dynamic_spawn_sec || 0}s` }
       ];
-      document.getElementById("debugMetricsGrid").innerHTML = dbgCards.map((c) => `
-        <div class="kpi-card">
-          <div class="kpi-label">${escapeHtml(c.label)}</div>
-          <div class="kpi-val" style="font-size:1.3rem;">${escapeHtml(c.val)}</div>
-          <div class="kpi-sub">${escapeHtml(c.sub)}</div>
-        </div>
-      `).join("");
+      setChildren("debugMetricsGrid", dbgCards.map(c => el("div",{class:"kpi-card"},[
+        el("div",{class:"kpi-label",text:c.label}),
+        el("div",{class:"kpi-val",style:"font-size:1.3rem;",text:c.val}),
+        el("div",{class:"kpi-sub",text:c.sub}),
+      ])));
 
       const clients = dbg.connected_clients || [];
       document.getElementById("connectedClientsCount").textContent = clients.length;
-      document.getElementById("connectedClientsBody").innerHTML = clients.map((c) => `
-        <tr>
-          <td><code>${escapeHtml(c.uid)}</code></td>
-          <td><span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${escapeHtml(c.avatar_color || '#6366f1')};margin-right:6px;"></span><b>${escapeHtml(c.display_name || "Guest")}</b></td>
-          <td>${escapeHtml((c.translation || "kjv").toUpperCase())}</td>
-          <td><b>${escapeHtml(c.book || "—")} ${c.chapter || ""}:${c.verse || ""}</b></td>
-          <td>${c.char_index || 0}</td>
-          <td><b>${c.wpm || 0} WPM</b></td>
-          <td>${c.is_spectator ? '<span class="badge" style="background:rgba(56,189,248,0.2);color:#7dd3fc;">Spectator</span>' : '<span class="badge" style="background:rgba(34,197,94,0.2);color:#86efac;">Typing</span>'}</td>
-          <td>🔥 ${c.streak_days || 0}d</td>
-        </tr>
-      `).join("") || `<tr><td colspan="8" style="color:var(--muted);">No active WebSocket clients connected</td></tr>`;
+      const ccBody=document.getElementById("connectedClientsBody");
+      ccBody.replaceChildren(...(clients.length?clients.map(c=>{
+        const tr=el("tr");
+        const nameTd=el("td"); nameTd.append(el("span",{style:`display:inline-block;width:10px;height:10px;border-radius:50%;background:${sanitizeColor(c.avatar_color||'#6366f1')};margin-right:6px;`}), el("b",{text:c.display_name||"Guest"}));
+        const modeTd=el("td"); modeTd.append(el("span",{class:"badge",style:c.is_spectator?"background:rgba(56,189,248,0.2);color:#7dd3fc;":"background:rgba(34,197,94,0.2);color:#86efac;",text:c.is_spectator?"Spectator":"Typing"}));
+        tr.append(el("td",{},[el("code",{text:c.uid||""})]), nameTd, el("td",{text:(c.translation||"kjv").toUpperCase()}), el("td",{},[el("b",{text:`${c.book||"—"} ${c.chapter||""}:${c.verse||""}`})]), el("td",{text:String(c.char_index||0)}), el("td",{},[el("b",{text:`${c.wpm||0} WPM`})]), modeTd, el("td",{text:`🔥 ${c.streak_days||0}d`}));
+        return tr;
+      }):[el("tr",{},[el("td",{colspan:"8",style:"color:var(--muted)",text:"No active WebSocket clients connected"})])]));
 
       const ds = dbg.loaded_translations || {};
-      document.getElementById("loadedDatasetsBox").innerHTML = Object.entries(ds).map(([id, cnt]) => `
-        <div style="background:rgba(15,23,42,0.7); border:1px solid var(--border); padding:0.55rem 0.9rem; border-radius:8px; font-size:0.82rem;">
-          <b>${escapeHtml(id.toUpperCase())}</b>: ${(cnt || 0).toLocaleString()} verses
-        </div>
-      `).join("") + `
-        <div style="background:rgba(15,23,42,0.7); border:1px solid var(--border); padding:0.55rem 0.9rem; border-radius:8px; font-size:0.82rem;">
-          <b>Book Guides (EN / ES)</b>: ${dbg.book_guides_en_count || 0} / ${dbg.book_guides_es_count || 0}
-        </div>
-      `;
+      const dsNodes = Object.entries(ds).map(([id,cnt])=>{ const d=el("div",{style:"background:rgba(15,23,42,0.7); border:1px solid var(--border); padding:0.55rem 0.9rem; border-radius:8px; font-size:0.82rem;"}); d.append(el("b",{text:id.toUpperCase()}), document.createTextNode(`: ${(cnt||0).toLocaleString()} verses`)); return d; });
+      const guides=el("div",{style:"background:rgba(15,23,42,0.7); border:1px solid var(--border); padding:0.55rem 0.9rem; border-radius:8px; font-size:0.82rem;"}); guides.append(el("b",{text:"Book Guides (EN / ES)"}), document.createTextNode(`: ${dbg.book_guides_en_count||0} / ${dbg.book_guides_es_count||0}`)); dsNodes.push(guides);
+      setChildren("loadedDatasetsBox", dsNodes);
 
-      // 6. Security & Audit Log
-      document.getElementById("adminSessionsBody").innerHTML = (dbg.active_admin_sessions || []).map((s) => `
-        <tr>
-          <td><code>${escapeHtml(s.token)}</code></td>
-          <td><b>${escapeHtml(s.username)}</b></td>
-          <td>${escapeHtml(s.ip)}</td>
-          <td>${s.expires_at ? new Date(s.expires_at).toISOString().replace("T", " ").slice(0, 19) : "—"}</td>
-        </tr>
-      `).join("");
+      const sessBody=document.getElementById("adminSessionsBody");
+      sessBody.replaceChildren(...((dbg.active_admin_sessions||[]).map(s=>el("tr",{},[
+        el("td",{},[el("code",{text:s.token||""})]), el("td",{},[el("b",{text:s.username||""})]), el("td",{text:s.ip||""}), el("td",{text:s.expires_at ? new Date(s.expires_at).toISOString().replace("T"," ").slice(0,19):"—"})
+      ]))));
 
-      document.getElementById("auditLogBody").innerHTML = (dbg.audit_log || []).map((a) => `
-        <tr>
-          <td>#${a.id}</td>
-          <td style="white-space:nowrap;">${a.timestamp ? new Date(a.timestamp).toISOString().replace("T", " ").slice(0, 19) : "—"}</td>
-          <td><b>${escapeHtml(a.actor)}</b></td>
-          <td><code>${escapeHtml(a.ip)}</code></td>
-          <td><span class="badge" style="background:rgba(99,102,241,0.2);color:#c7d2fe;">${escapeHtml(a.action)}</span></td>
-          <td>${escapeHtml(a.details)}</td>
-        </tr>
-      `).join("");
+      const auditBody=document.getElementById("auditLogBody");
+      auditBody.replaceChildren(...((dbg.audit_log||[]).map(a=>el("tr",{},[
+        el("td",{text:`#${a.id}`}), el("td",{style:"white-space:nowrap;",text:a.timestamp?new Date(a.timestamp).toISOString().replace("T"," ").slice(0,19):"—"}), el("td",{},[el("b",{text:a.actor||""})]), el("td",{},[el("code",{text:a.ip||""})]), el("td",{},[el("span",{class:"badge",style:"background:rgba(99,102,241,0.2);color:#c7d2fe;",text:a.action||""})]), el("td",{text:a.details||""})
+      ]))));
     }
 
     function renderUsersTable(users) {
@@ -1467,25 +1418,23 @@
                (u.email || "").toLowerCase().includes(q);
       });
       document.getElementById("usersCountLabel").textContent = filtered.length;
-      document.getElementById("usersTableBody").innerHTML = filtered.map((u) => `
-        <tr>
-          <td>${u.is_online ? '<span class="badge" style="background:rgba(34,197,94,0.2);color:#4ade80;">● Online</span>' : `<span style="color:var(--muted);font-size:0.74rem;">${escapeHtml(u.last_active || "Offline")}</span>`}</td>
-          <td><code>${escapeHtml(u.uid)}</code></td>
-          <td>
-            <b>${escapeHtml(u.display_name)}</b>
-            ${u.username ? `<br/><span style="font-size:0.72rem;color:var(--cyan);">@${escapeHtml(u.username)}</span>` : ''}
-          </td>
-          <td>🔥 ${u.current_streak}d <span style="color:var(--muted);">(best ${u.longest_streak}d)</span></td>
-          <td><b>${u.total_verses_typed}</b> v · ${(u.total_chars_typed || 0).toLocaleString()} c</td>
-          <td><b>${u.top_wpm}</b> / ${u.avg_wpm} WPM</td>
-          <td>Lv. <b>${u.guardian_level}</b> (${u.guardian_power} Pwr · ${u.guardian_wards} 🛡️ · 🪙 ${u.summon_tokens || 0})</td>
-          <td><b>${u.demons_defeated}</b> ${u.tracker_unlocked ? '🧭' : ''}</td>
-          <td>💥 <b>${u.passage_burst_damage}</b></td>
-          <td>
-            <button class="btn btn-sm btn-ghost" onclick="promptEditUser('${escapeHtml(u.uid)}', ${u.guardian_level}, ${u.demons_defeated}, ${u.passage_burst_damage}, ${u.summon_tokens || 0})">✏️ Edit</button>
-          </td>
-        </tr>
-      `).join("") || `<tr><td colspan="10" style="color:var(--muted);">No matching users found</td></tr>`;
+      const uBody=document.getElementById("usersTableBody");
+      uBody.replaceChildren(...(filtered.length?filtered.map(u=>{
+        const tr=el("tr");
+        const onlineTd=el("td");
+        if(u.is_online) onlineTd.append(el("span",{class:"badge",style:"background:rgba(34,197,94,0.2);color:#4ade80;",text:"● Online"}));
+        else onlineTd.append(el("span",{style:"color:var(--muted);font-size:0.74rem;",text:u.last_active||"Offline"}));
+        const nameTd=el("td"); nameTd.append(el("b",{text:u.display_name||""})); if(u.username){nameTd.append(el("br"), el("span",{style:"font-size:0.72rem;color:var(--cyan);",text:`@${u.username}`}));}
+        const streakTd=el("td"); streakTd.append(document.createTextNode(`🔥 ${u.current_streak||0}d `), el("span",{style:"color:var(--muted);",text:`(best ${u.longest_streak||0}d)`}));
+        const typedTd=el("td"); typedTd.append(el("b",{text:String(u.total_verses_typed||0)}), document.createTextNode(` v · ${(u.total_chars_typed||0).toLocaleString()} c`));
+        const wpmTd=el("td"); wpmTd.append(el("b",{text:String(u.top_wpm||0)}), document.createTextNode(` / ${u.avg_wpm||0} WPM`));
+        const guardTd=el("td"); guardTd.textContent=`Lv. ${u.guardian_level||0} (${u.guardian_power||0} Pwr · ${u.guardian_wards||0} 🛡️ · 🪙 ${u.summon_tokens||0})`;
+        const slainTd=el("td"); slainTd.append(el("b",{text:String(u.demons_defeated||0)}), document.createTextNode(u.tracker_unlocked?' 🧭':''));
+        const burstTd=el("td"); burstTd.append(document.createTextNode('💥 '), el("b",{text:String(u.passage_burst_damage||0)}));
+        const actTd=el("td"); const btn=el("button",{class:"btn btn-sm btn-ghost",text:"✏️ Edit"}); btn.addEventListener('click',()=>promptEditUser(u.uid||'',u.guardian_level||0,u.demons_defeated||0,u.passage_burst_damage||0,u.summon_tokens||0)); actTd.append(btn);
+        tr.append(onlineTd, el("td",{},[el("code",{text:u.uid||""})]), nameTd, streakTd, typedTd, wpmTd, guardTd, slainTd, burstTd, actTd);
+        return tr;
+      }):[el("tr",{},[el("td",{colspan:"10",style:"color:var(--muted)",text:"No matching users found"})])]));
     }
 
     document.getElementById("userSearchInput").addEventListener("input", () => {
@@ -1666,11 +1615,7 @@
       const sel = document.getElementById("spawnRank");
       if (!sel || !Array.isArray(demonTypes) || !demonTypes.length) return;
       const cur = sel.value || "fiend";
-      sel.innerHTML = demonTypes.map((dt) => `
-        <option value="${escapeHtml(dt.rank)}" ${dt.rank === cur ? "selected" : ""}>
-          ${escapeHtml(dt.icon || "😈")} ${escapeHtml(dt.name)} (${escapeHtml(dt.rank)})
-        </option>
-      `).join("");
+      sel.replaceChildren(...demonTypes.map(dt=>{const o=document.createElement('option'); o.value=dt.rank||''; o.selected=dt.rank===cur; o.textContent=`${dt.icon||"😈"} ${dt.name||""} (${dt.rank||""})`; return o;}));
     }
 
     function renderDemonTypesEditor(demonTypes, wildDemons) {
@@ -1678,139 +1623,60 @@
       const countLbl = document.getElementById("demonTypesCountLabel");
       if (!container) return;
       countLbl.textContent = (demonTypes || []).length;
-
       const wildCountByRank = {};
-      (wildDemons || []).forEach((wd) => {
-        wildCountByRank[wd.rank] = (wildCountByRank[wd.rank] || 0) + 1;
-      });
-
-      container.innerHTML = (demonTypes || []).map((dt) => {
-        const r = escapeHtml(dt.rank);
-        const isBuiltIn = !dt.is_custom && (dt.rank === "imp" || dt.rank === "fiend" || dt.rank === "tormentor" || dt.rank === "apollyon");
-        const activeCount = wildCountByRank[dt.rank] || 0;
+      (wildDemons || []).forEach((wd) => { wildCountByRank[wd.rank] = (wildCountByRank[wd.rank] || 0) + 1; });
+      container.replaceChildren(...(demonTypes||[]).map(dt => {
+        const r = String(dt.rank||"");
+        const isBuiltIn = !dt.is_custom && (r==="imp"||r==="fiend"||r==="tormentor"||r==="apollyon");
+        const activeCount = wildCountByRank[r]||0;
         const baseWpm = dt.base_level_wpm || dt.wpm || 15;
         const wpmStep = dt.wpm_per_level !== undefined ? dt.wpm_per_level : 5;
         const maxLv = dt.max_level || 5;
-        const maxDuelWpm = baseWpm + (maxLv - 1) * wpmStep;
-
-        return `
-          <div class="section-card" id="dtCard_${r}" style="margin-bottom:0; border-left: 4px solid ${escapeHtml(dt.color || '#ef4444')}; background: rgba(15, 23, 42, 0.72);">
-            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.65rem; margin-bottom:0.85rem; padding-bottom:0.6rem; border-bottom:1px solid var(--border);">
-              <div style="display:flex; align-items:center; gap:0.65rem;">
-                <span style="font-size:1.75rem;">${escapeHtml(dt.icon || "😈")}</span>
-                <div>
-                  <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
-                    <strong style="font-size:1.02rem; color:${escapeHtml(dt.color || '#f8fafc')};">${escapeHtml(dt.name)}</strong>
-                    <code style="background:rgba(255,255,255,0.08); padding:0.12rem 0.45rem; border-radius:6px; font-size:0.74rem;">rank: ${r}</code>
-                    ${isBuiltIn
-                      ? '<span class="badge" style="background:rgba(99,102,241,0.2);color:#c7d2fe;">Canonical Built-In</span>'
-                      : '<span class="badge" style="background:rgba(168,85,247,0.25);color:#e9d5ff;">Custom Type</span>'}
-                    ${dt.is_boss ? '<span class="badge" style="background:rgba(239,68,68,0.25);color:#fca5a5;">👑 Boss Entity</span>' : ''}
-                    <span class="badge" style="background:rgba(34,197,94,0.15);color:#86efac;">${activeCount} roaming in wild</span>
-                  </div>
-                  <div style="font-size:0.76rem; color:var(--muted); margin-top:0.15rem;">
-                    ${escapeHtml(dt.title)} · Duel WPM: <b>${baseWpm}–${maxDuelWpm} WPM</b> (Lv.1–${maxLv}) · Wild WPM: <b>${dt.wild_min_wpm || 10}–${dt.wild_max_wpm || 22} WPM</b> · Wild HP: <b>${(dt.wild_base_hp || 100) + (dt.wild_hp_per_level || 60)}–${(dt.wild_base_hp || 100) + maxLv * (dt.wild_hp_per_level || 60)} HP</b>
-                  </div>
-                </div>
-              </div>
-              <div style="display:flex; gap:0.45rem; flex-wrap:wrap;">
-                <button type="button" class="btn btn-sm btn-ghost" onclick="spawnFromDemonType('${r}')">⚡ Spawn Wild Now</button>
-                <button type="button" class="btn btn-sm btn-danger" onclick="deleteOrResetDemonType('${r}', ${isBuiltIn})">
-                  ${isBuiltIn ? "↺ Reset Type" : "🗑️ Delete Type"}
-                </button>
-                <button type="button" class="btn btn-sm btn-success" onclick="saveDemonTypeCard('${r}')">💾 Save ${escapeHtml(dt.name)}</button>
-              </div>
-            </div>
-
-            <div class="param-grid" style="grid-template-columns: repeat(auto-fill, minmax(185px, 1fr)); gap:0.65rem;">
-              <div class="param-item">
-                <label>Display Name</label>
-                <input type="text" id="dt_${r}_name" value="${escapeHtml(dt.name)}" />
-              </div>
-              <div class="param-item">
-                <label>Title / Epithet</label>
-                <input type="text" id="dt_${r}_title" value="${escapeHtml(dt.title)}" />
-              </div>
-              <div class="param-item">
-                <label>Icon &amp; Hex Color</label>
-                <div style="display:flex; gap:0.35rem;">
-                  <input type="text" id="dt_${r}_icon" value="${escapeHtml(dt.icon || '😈')}" style="width:64px; text-align:center;" />
-                  <input type="text" id="dt_${r}_color" value="${escapeHtml(dt.color || '#ef4444')}" />
-                </div>
-              </div>
-              <div class="param-item">
-                <label>Default Lv / Max Lv</label>
-                <div style="display:flex; gap:0.35rem;">
-                  <input type="number" id="dt_${r}_level" value="${dt.level || 1}" min="1" max="10" />
-                  <input type="number" id="dt_${r}_max_level" value="${dt.max_level || 5}" min="1" max="10" />
-                </div>
-              </div>
-              <div class="param-item">
-                <label>Duel Base Lv.1 WPM</label>
-                <input type="number" id="dt_${r}_base_wpm" value="${dt.base_level_wpm || dt.wpm || 15}" min="4" max="300" />
-              </div>
-              <div class="param-item">
-                <label>Duel WPM / Level</label>
-                <input type="number" id="dt_${r}_wpm_per_level" value="${dt.wpm_per_level !== undefined ? dt.wpm_per_level : 5}" min="0" max="100" />
-              </div>
-              <div class="param-item">
-                <label>Wild WPM (Min / Max)</label>
-                <div style="display:flex; gap:0.35rem;">
-                  <input type="number" id="dt_${r}_wild_min_wpm" value="${dt.wild_min_wpm || 10}" min="4" max="200" />
-                  <input type="number" id="dt_${r}_wild_max_wpm" value="${dt.wild_max_wpm || 22}" min="4" max="200" />
-                </div>
-              </div>
-              <div class="param-item">
-                <label>Wild Base HP &amp; HP/Lv</label>
-                <div style="display:flex; gap:0.35rem;">
-                  <input type="number" id="dt_${r}_wild_base_hp" value="${dt.wild_base_hp || 100}" min="10" max="20000" />
-                  <input type="number" id="dt_${r}_wild_hp_per_level" value="${dt.wild_hp_per_level !== undefined ? dt.wild_hp_per_level : 60}" min="0" max="5000" />
-                </div>
-              </div>
-              <div class="param-item">
-                <label>Wild Spawn Weight</label>
-                <input type="number" id="dt_${r}_spawn_weight" value="${dt.spawn_weight !== undefined ? dt.spawn_weight : 1}" min="0" max="100" />
-              </div>
-              <div class="param-item">
-                <label>Ambush Ratio (Min–Max)</label>
-                <div style="display:flex; gap:0.35rem;">
-                  <input type="number" step="0.05" id="dt_${r}_min_ratio" value="${dt.min_progress_ratio !== undefined ? dt.min_progress_ratio : 0}" min="0" max="1" />
-                  <input type="number" step="0.05" id="dt_${r}_max_ratio" value="${dt.max_progress_ratio !== undefined ? dt.max_progress_ratio : 1}" min="0" max="1" />
-                </div>
-              </div>
-              <div class="param-item">
-                <label>Smoke Block Duration (s)</label>
-                <input type="number" step="0.1" id="dt_${r}_block_duration" value="${dt.block_duration || 2.5}" min="0.5" max="15" />
-              </div>
-              <div class="param-item">
-                <label>Ability Interval (Chars)</label>
-                <input type="number" id="dt_${r}_ability_interval" value="${dt.ability_interval_chars || 10}" min="2" max="100" />
-              </div>
-              <div class="param-item">
-                <label>Shroud Chance &amp; Words</label>
-                <div style="display:flex; gap:0.35rem;">
-                  <input type="number" step="0.05" id="dt_${r}_shroud_chance" value="${dt.shroud_chance !== undefined ? dt.shroud_chance : 0.6}" min="0" max="1" />
-                  <input type="number" id="dt_${r}_shroud_range" value="${dt.base_shroud_range || 2}" min="1" max="10" />
-                </div>
-              </div>
-              <div class="param-item">
-                <label>Boss Flag &amp; Raid HP</label>
-                <div style="display:flex; align-items:center; gap:0.4rem;">
-                  <label style="display:inline-flex; align-items:center; gap:0.25rem; margin:0;"><input type="checkbox" id="dt_${r}_is_boss" ${dt.is_boss ? "checked" : ""} /> Boss</label>
-                  <input type="number" id="dt_${r}_total_hp" value="${dt.total_hp || 0}" min="0" max="100000" />
-                </div>
-              </div>
-              <div class="param-item" style="grid-column: span 2;">
-                <label>Description / Lore</label>
-                <input type="text" id="dt_${r}_desc" value="${escapeHtml(dt.description || '')}" />
-              </div>
-            </div>
-          </div>
-        `;
-      }).join("");
+        const maxDuelWpm = baseWpm + (maxLv-1)*wpmStep;
+        const card = el("div",{class:"section-card",id:`dtCard_${r}`,style:`margin-bottom:0; border-left: 4px solid ${sanitizeColor(dt.color||'#ef4444')}; background: rgba(15, 23, 42, 0.72);`});
+        const header = el("div",{style:"display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.65rem; margin-bottom:0.85rem; padding-bottom:0.6rem; border-bottom:1px solid var(--border);"});
+        const left = el("div",{style:"display:flex; align-items:center; gap:0.65rem;"});
+        left.append(el("span",{style:"font-size:1.75rem;",text:dt.icon||"😈"}));
+        const info = el("div");
+        const badges = el("div",{style:"display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;"});
+        badges.append(el("strong",{style:`font-size:1.02rem; color:${sanitizeColor(dt.color||'#f8fafc')};`,text:dt.name||r}), el("code",{style:"background:rgba(255,255,255,0.08); padding:0.12rem 0.45rem; border-radius:6px; font-size:0.74rem;",text:`rank: ${r}`}));
+        badges.append(el("span",{class:"badge",style:isBuiltIn?"background:rgba(99,102,241,0.2);color:#c7d2fe;":"background:rgba(168,85,247,0.25);color:#e9d5ff;",text:isBuiltIn?"Canonical Built-In":"Custom Type"}));
+        if(dt.is_boss) badges.append(el("span",{class:"badge",style:"background:rgba(239,68,68,0.25);color:#fca5a5;",text:"👑 Boss Entity"}));
+        badges.append(el("span",{class:"badge",style:"background:rgba(34,197,94,0.15);color:#86efac;",text:`${activeCount} roaming in wild`}));
+        const sub = el("div",{style:"font-size:0.76rem; color:var(--muted); margin-top:0.15rem;"});
+        sub.append(document.createTextNode(`${dt.title||""} · Duel WPM: `), el("b",{text:`${baseWpm}–${maxDuelWpm} WPM`}), document.createTextNode(` (Lv.1–${maxLv}) · Wild WPM: `), el("b",{text:`${dt.wild_min_wpm||10}–${dt.wild_max_wpm||22} WPM`}), document.createTextNode(` · Wild HP: `), el("b",{text:`${(dt.wild_base_hp||100)+(dt.wild_hp_per_level||60)}–${(dt.wild_base_hp||100)+maxLv*(dt.wild_hp_per_level||60)} HP`}));
+        info.append(badges,sub); left.append(info);
+        const actions = el("div",{style:"display:flex; gap:0.45rem; flex-wrap:wrap;"});
+        const spawnBtn=el("button",{class:"btn btn-sm btn-ghost",type:"button",text:"⚡ Spawn Wild Now"}); spawnBtn.addEventListener('click',()=>spawnFromDemonType(r));
+        const delBtn=el("button",{class:"btn btn-sm btn-danger",type:"button",text:isBuiltIn?"↺ Reset Type":"🗑️ Delete Type"}); delBtn.addEventListener('click',()=>deleteOrResetDemonType(r,isBuiltIn));
+        const saveBtn=el("button",{class:"btn btn-sm btn-success",type:"button",text:`💾 Save ${dt.name||r}`}); saveBtn.addEventListener('click',()=>saveDemonTypeCard(r));
+        actions.append(spawnBtn,delBtn,saveBtn);
+        header.append(left,actions); card.append(header);
+        const grid=el("div",{class:"param-grid",style:"grid-template-columns: repeat(auto-fill, minmax(185px, 1fr)); gap:0.65rem;"});
+        const addField=(label,id,val,type="text",attrs={})=>{const w=el("div",{class:"param-item"}); w.append(el("label",{text:label})); w.append(el("input",Object.assign({type,id,value:String(val??"")},attrs))); grid.append(w);};
+        const addPair=(label,id1,v1,id2,v2,a1={},a2={})=>{const w=el("div",{class:"param-item"}); w.append(el("label",{text:label})); const row=el("div",{style:"display:flex; gap:0.35rem;"}); row.append(el("input",Object.assign({type:"number",id:id1,value:String(v1)},a1)), el("input",Object.assign({type:"number",id:id2,value:String(v2)},a2))); w.append(row); grid.append(w);};
+        addField("Display Name",`dt_${r}_name`,dt.name||"");
+        addField("Title / Lore",`dt_${r}_title`,dt.title||"");
+        addField("Icon Emoji",`dt_${r}_icon`,dt.icon||"😈");
+        addField("Color (Hex)",`dt_${r}_color`,dt.color||"#ef4444");
+        addPair("Base Level & Max Level",`dt_${r}_base_level`,dt.base_level||1,`dt_${r}_max_level`,dt.max_level||5,{min:1,max:99},{min:1,max:99});
+        addPair("Duel WPM (Base & +/Lv)",`dt_${r}_wpm`,baseWpm,`dt_${r}_wpm_per_level`,wpmStep,{min:5,max:300},{min:0,max:50});
+        addPair("Wild WPM (Min–Max)",`dt_${r}_wild_min_wpm`,dt.wild_min_wpm||10,`dt_${r}_wild_max_wpm`,dt.wild_max_wpm||22,{min:4,max:200},{min:4,max:200});
+        addPair("Wild Base HP & HP/Lv",`dt_${r}_wild_base_hp`,dt.wild_base_hp||100,`dt_${r}_wild_hp_per_level`,dt.wild_hp_per_level!==undefined?dt.wild_hp_per_level:60,{min:10,max:20000},{min:0,max:5000});
+        addField("Wild Spawn Weight",`dt_${r}_spawn_weight`,dt.spawn_weight!==undefined?dt.spawn_weight:1,"number",{min:0,max:100});
+        addPair("Ambush Ratio (Min–Max)",`dt_${r}_min_ratio`,dt.min_progress_ratio!==undefined?dt.min_progress_ratio:0,`dt_${r}_max_ratio`,dt.max_progress_ratio!==undefined?dt.max_progress_ratio:1,{step:"0.05",min:0,max:1},{step:"0.05",min:0,max:1});
+        addField("Smoke Block Duration (s)",`dt_${r}_block_duration`,dt.block_duration||2.5,"number",{step:"0.1",min:0.5,max:15});
+        addField("Ability Interval (Chars)",`dt_${r}_ability_interval`,dt.ability_interval_chars||10,"number",{min:2,max:100});
+        addPair("Shroud Chance & Words",`dt_${r}_shroud_chance`,dt.shroud_chance!==undefined?dt.shroud_chance:0.6,`dt_${r}_shroud_range`,dt.base_shroud_range||2,{step:"0.05",min:0,max:1},{min:1,max:10});
+        const bossW=el("div",{class:"param-item"}); bossW.append(el("label",{text:"Boss Flag & Raid HP"})); const bossRow=el("div",{style:"display:flex; align-items:center; gap:0.4rem;"}); const bossLbl=el("label",{style:"display:inline-flex; align-items:center; gap:0.25rem; margin:0;"}); const bossCb=el("input",{type:"checkbox",id:`dt_${r}_is_boss`}); bossCb.checked=!!dt.is_boss; bossLbl.append(bossCb, document.createTextNode(" Boss")); bossRow.append(bossLbl, el("input",{type:"number",id:`dt_${r}_total_hp`,value:String(dt.total_hp||0),min:0,max:100000})); bossW.append(bossRow); grid.append(bossW);
+        const descW=el("div",{class:"param-item",style:"grid-column: span 2;"}); descW.append(el("label",{text:"Description / Lore"}), el("input",{type:"text",id:`dt_${r}_desc`,value:dt.description||""})); grid.append(descW);
+        card.append(grid);
+        return card;
+      }));
+      if(!(demonTypes||[]).length) container.replaceChildren(el("div",{style:"color:var(--muted); font-size:0.85rem;",text:"No demon types loaded from server."}));
     }
 
-    function readDemonTypeCard(rank) {
+    function readDemonTypeCard(rank) {    function readDemonTypeCard(rank) {
       const getStr = (suffix, def = "") => {
         const el = document.getElementById(`dt_${rank}_${suffix}`);
         return el ? el.value.trim() : def;
