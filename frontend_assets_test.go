@@ -91,7 +91,7 @@ func TestFrontendXSSAndContractInvariants(t *testing.T) {
 		t.Errorf("showToast must use textContent and aria-live")
 	}
 
-	// Required frontend hardening hooks
+	// Required frontend hardening & UI polish hooks
 	for _, needle := range []string{
 		"function sanitizeColor(",
 		"function safeWsSend(",
@@ -100,6 +100,11 @@ func TestFrontendXSSAndContractInvariants(t *testing.T) {
 		`type: "watch_global_angel"`,
 		`if (msg.type === "spectator_state")`,
 		`const demonEffectTimers = [];`,
+		`document.querySelectorAll(".modal-backdrop.open")`,
+		`document.createDocumentFragment()`,
+		`translate3d(`,
+		`id="btnFontSmaller"`,
+		`id="jumpQuickInput"`,
 	} {
 		if !strings.Contains(idx, needle) {
 			t.Errorf("index.html missing expected contract/hardening snippet %q", needle)

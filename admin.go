@@ -1377,6 +1377,116 @@ func collectAdminAnalytics(ctx context.Context) AdminAnalyticsSnapshot {
 			}
 			rows.Close()
 		}
+
+		// WPM Distribution
+		if rows, err := ps.pool.Query(ctx, `
+			SELECT CASE
+				WHEN wpm < 40 THEN '0-39 WPM'
+				WHEN wpm < 60 THEN '40-59 WPM'
+				WHEN wpm < 80 THEN '60-79 WPM'
+				WHEN wpm < 100 THEN '80-99 WPM'
+				WHEN wpm < 120 THEN '100-119 WPM'
+				ELSE '120+ WPM'
+			END AS bucket, COUNT(*)
+			FROM typing_sessions
+			WHERE wpm > 0
+			GROUP BY 1
+		`); err == nil {
+			for rows.Next() {
+				var bucket string
+				var cnt int
+				if rows.Scan(&bucket, &cnt) == nil {
+					snap.WPMDistribution[bucket] = cnt
+				}
+			}
+			rows.Close()
+		}
+
+		// Top Verses
+		if rows, err := ps.pool.Query(ctx, `
+			SELECT translation || ':' || book_name || ':' || chapter::text || ':' || verse::text, times_completed
+			FROM global_verse_completions
+			ORDER BY times_completed DESC
+			LIMIT 15
+		`); err == nil {
+			for rows.Next() {
+				var v AdminVerseUsage
+				if rows.Scan(&v.Key, &v.Completions) == nil {
+					snap.TopVerses = append(snap.TopVerses, v)
+				}
+			}
+			rows.Close()
+		}
+
+		// 14-day Daily Trend
+		pgDaily := make(map[string]AdminDailyActivity)
+		if rows, err := ps.pool.Query(ctx, `
+			SELECT TO_CHAR(started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day,
+			       COUNT(*), COALESCE(SUM(chars_typed), 0), COALESCE(AVG(NULLIF(wpm, 0)), 0)::int
+			FROM typing_sessions
+			WHERE started_at >= CURRENT_TIMESTAMP - interval '14 days'
+			GROUP BY 1
+		`); err == nil {
+			for rows.Next() {
+				var d AdminDailyActivity
+				if rows.Scan(&d.Date, &d.Sessions, &d.Chars, &d.AvgWPM) == nil {
+					pgDaily[d.Date] = d
+				}
+			}
+			rows.Close()
+		}
+		pgTrendNow := time.Now().UTC()
+		for i := 13; i >= 0; i-- {
+			day := pgTrendNow.AddDate(0, 0, -i).Format("2006-01-02")
+			if d, ok := pgDaily[day]; ok {
+				snap.DailyTrend = append(snap.DailyTrend, d)
+			} else {
+				snap.DailyTrend = append(snap.DailyTrend, AdminDailyActivity{Date: day})
+			}
+		}
+
+		// Top Users table for admin moderation & management
+		if rows, err := ps.pool.Query(ctx, `
+			SELECT u.uid,
+			       COALESCE(NULLIF(ua.username, ''), ''),
+			       COALESCE(NULLIF(ua.display_name, ''), 'Typist ' || LEFT(u.uid, 6)),
+			       COALESCE(ua.email, ''),
+			       COALESCE(us.current_streak, 0),
+			       COALESCE(us.longest_streak, 0),
+			       COALESCE(us.total_verses_typed, 0),
+			       COALESCE(us.total_chars_typed, 0),
+			       COALESCE(us.total_seconds, 0),
+			       COALESCE(ss.guardian_level, 1),
+			       COALESCE(ss.demons_defeated, 0),
+			       COALESCE(ss.summon_tokens, 0),
+			       COALESCE(ss.passage_burst_damage, 30),
+			       COALESCE(us.last_active_date, '')
+			FROM users u
+			LEFT JOIN user_accounts ua ON ua.uid = u.uid
+			LEFT JOIN user_streaks us ON us.uid = u.uid
+			LEFT JOIN sanctuary_settings ss ON ss.uid = u.uid
+			WHERE u.uid NOT LIKE 'angel-%' AND u.uid NOT LIKE 'demon-%'
+			ORDER BY COALESCE(us.total_verses_typed, 0) DESC, u.last_active DESC
+			LIMIT 100
+		`); err == nil {
+			for rows.Next() {
+				var row AdminUserRow
+				if rows.Scan(
+					&row.UID, &row.Username, &row.DisplayName, &row.Email,
+					&row.CurrentStreak, &row.LongestStreak, &row.TotalVersesTyped, &row.TotalCharsTyped,
+					&row.TotalSeconds, &row.GuardianLevel, &row.DemonsDefeated, &row.SummonTokens,
+					&row.PassageBurstDamage, &row.LastActive,
+				) == nil {
+					row.IsRegistered = row.Username != "" && strings.HasPrefix(row.UID, "acc_")
+					row.IsOnline = onlineUIDs[row.UID]
+					row.GuardianPower = 10 + (max(1, row.GuardianLevel)-1)*2
+					row.GuardianWards = (max(1, row.GuardianLevel) - 1) / 3
+					row.TrackerUnlocked = row.DemonsDefeated >= 6
+					snap.Users = append(snap.Users, row)
+				}
+			}
+			rows.Close()
+		}
 	}
 
 	return snap

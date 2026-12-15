@@ -6,30 +6,32 @@
     <link rel="icon" href="./logo.svg" />
     <link rel="manifest" href="/manifest.json" />
     <meta name="theme-color" content="#0f172a" />
-    <title>Praise the Sun! \ [T]/</title>
+    <title>elespe — Holy Bible Typing Trainer</title>
     <style>
       :root,
       html[data-theme="light"] {
-        --bg: #f8fafc;
-        --bg-soft: #edf2f7;
-        --card: rgba(255, 255, 255, 0.94);
-        --card-solid: #ffffff;
-        --accent: #d97706;
-        --accent-bright: #f59e0b;
-        --accent-soft: rgba(245, 158, 11, 0.16);
-        --glow: rgba(245, 158, 11, 0.3);
-        --text: #0f172a;
-        --text-sub: #334155;
-        --muted: #64748b;
-        --border: rgba(15, 23, 42, 0.11);
-        --border-focus: rgba(217, 119, 6, 0.45);
-        --success: #16a34a;
-        --success-soft: rgba(22, 163, 74, 0.14);
-        --danger: #dc2626;
-        --danger-soft: rgba(220, 38, 38, 0.14);
-        --shadow: 0 16px 40px -8px rgba(15, 23, 42, 0.08), 0 4px 12px -2px rgba(15, 23, 42, 0.04);
+        --bg: #f6f3ec;
+        --bg-soft: #ede8dc;
+        --card: rgba(255, 253, 248, 0.92);
+        --card-solid: #fffefb;
+        --accent: #b45309;
+        --accent-bright: #d97706;
+        --accent-soft: rgba(180, 83, 9, 0.12);
+        --glow: rgba(217, 119, 6, 0.22);
+        --text: #18181b;
+        --text-sub: #3f3f46;
+        --muted: #6b7280;
+        --border: rgba(24, 24, 27, 0.1);
+        --border-focus: rgba(180, 83, 9, 0.45);
+        --success: #15803d;
+        --success-soft: rgba(21, 128, 61, 0.12);
+        --danger: #b91c1c;
+        --danger-soft: rgba(185, 28, 28, 0.12);
+        --shadow: 0 12px 32px -12px rgba(24, 24, 27, 0.08), 0 2px 8px -2px rgba(24, 24, 27, 0.04);
         --radius: 16px;
-        --cat-glow-op: 0.12;
+        --cat-glow-op: 0.08;
+        --reader-font-size: 1.56rem;
+        --dock-panel-bg: rgba(24, 24, 27, 0.03);
       }
 
       @media (prefers-color-scheme: dark) {
@@ -2099,6 +2101,274 @@
         border-color: var(--accent) !important;
         background: var(--accent-soft) !important;
       }
+
+      /* ---- UI Polish Overhaul: Calm Editorial Sanctuary, Single Focal Canvas & Light/Dark Legibility ---- */
+      .app {
+        max-width: 920px;
+        padding: 1rem 1.25rem 5.5rem;
+        gap: 1.15rem;
+      }
+      .topbar {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        box-shadow: 0 6px 24px -10px rgba(0, 0, 0, 0.18);
+        padding: 0.55rem 0.85rem 0.45rem;
+        gap: 0.45rem;
+      }
+      .brand-title {
+        font-size: 1rem;
+        letter-spacing: -0.02em;
+      }
+      .nav-label {
+        display: none;
+      }
+      .nav-divider {
+        height: 16px;
+        opacity: 0.65;
+      }
+      .trans-select,
+      .primary-select,
+      .book-action-btn,
+      .nav-arrow,
+      .verse-ref-btn,
+      .icon-btn {
+        height: 34px;
+        border-radius: 9px;
+        transition: border-color 0.16s ease, background-color 0.16s ease, color 0.16s ease, transform 0.14s ease;
+      }
+      .verse-ref-btn {
+        padding: 0 0.7rem;
+        font-size: 0.86rem;
+      }
+      .nav-arrow {
+        padding: 0 0.55rem;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+      }
+
+      /* Flatten nested panel > verse-card boxes so Typing Stage is the clear visual hero */
+      .panel {
+        background: transparent;
+        border: none;
+        box-shadow: none;
+        backdrop-filter: none;
+        padding: 0.35rem 0 0;
+        gap: 0.85rem;
+      }
+      .verse-card {
+        background: transparent;
+        border: none;
+        border-radius: 0;
+        padding: 0;
+        gap: 0.75rem;
+      }
+      .typing-stage {
+        background: var(--card-solid);
+        border: 1px solid var(--border);
+        border-radius: 18px;
+        padding: 2rem 2.2rem 2.1rem;
+        min-height: 168px;
+        box-shadow: var(--shadow);
+        transition: border-color 0.22s ease, box-shadow 0.22s ease, transform 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+      }
+      .typing-stage.focused {
+        border-color: var(--border-focus);
+        box-shadow: var(--shadow), 0 0 0 3px var(--accent-soft);
+      }
+      .verse-reader {
+        font-size: var(--reader-font-size, 1.56rem);
+        line-height: 1.9;
+        letter-spacing: 0.004em;
+        color: var(--text);
+      }
+      .char.pending {
+        color: var(--text-sub);
+        opacity: 0.62;
+      }
+      .char.current {
+        color: var(--accent-bright);
+        font-weight: 700;
+        opacity: 1;
+        box-shadow: 0 2.5px 0 var(--accent);
+        animation: caretGlow 1.15s ease-in-out infinite;
+      }
+      @keyframes caretGlow {
+        0%, 100% { box-shadow: 0 2.5px 0 var(--accent); }
+        50% { box-shadow: 0 2.5px 0 transparent; }
+      }
+
+      /* Quiet, uncluttered stage micro-bar & footer */
+      .stage-micro-bar {
+        margin-bottom: 0;
+        padding: 0 0.25rem;
+      }
+      .smart-buff-pill {
+        height: 24px;
+        font-size: 0.7rem;
+        font-weight: 700;
+        opacity: 0.88;
+      }
+      .smart-buff-pill:hover {
+        opacity: 1;
+      }
+      .typing-footer {
+        padding: 0 0.25rem;
+        font-size: 0.78rem;
+      }
+      .font-size-controls {
+        display: inline-flex;
+        align-items: center;
+        border: 1px solid var(--border);
+        border-radius: 7px;
+        overflow: hidden;
+        background: var(--card-solid);
+      }
+      .font-size-btn {
+        background: transparent;
+        border: none;
+        color: var(--muted);
+        font-size: 0.72rem;
+        font-weight: 700;
+        padding: 0.18rem 0.45rem;
+        cursor: pointer;
+      }
+      .font-size-btn:hover {
+        color: var(--text);
+        background: var(--bg-soft);
+      }
+      .font-size-btn + .font-size-btn {
+        border-left: 1px solid var(--border);
+      }
+
+      /* Whisper-quiet Companion Dock */
+      .guardian-tabs-shell {
+        background: var(--card);
+        border-radius: 12px;
+      }
+      .guardian-tab-panels {
+        background: var(--dock-panel-bg, rgba(15, 23, 42, 0.22));
+      }
+
+      /* Cohesive Bottom Bar (replace rainbow neon borders with unified calm pills) */
+      .bottom-bar {
+        background: var(--card);
+        border-top: 1px solid var(--border);
+        box-shadow: 0 -6px 24px -8px rgba(0, 0, 0, 0.2);
+        padding: 0.5rem 1rem;
+      }
+      .bottom-bar-inner {
+        max-width: 920px;
+      }
+      .bottom-actions {
+        gap: 0.35rem;
+      }
+      .bottom-actions .icon-btn {
+        height: 32px;
+        padding: 0 0.6rem;
+        font-size: 0.76rem;
+        border-color: var(--border);
+        color: var(--text-sub);
+        background: var(--card-solid);
+      }
+      .bottom-actions .icon-btn:hover {
+        color: var(--text);
+        border-color: var(--accent);
+        background: var(--accent-soft);
+      }
+      .bottom-divider {
+        width: 1px;
+        height: 18px;
+        background: var(--border);
+        margin: 0 0.15rem;
+        flex-shrink: 0;
+      }
+
+      /* Light mode contrast fixes for dark-coded semantic badges */
+      html[data-theme="light"] .smart-buff-pill,
+      :root:not([data-theme="dark"]) .smart-buff-pill {
+        color: var(--text) !important;
+        background: var(--card-solid) !important;
+        border-color: var(--border) !important;
+      }
+      html[data-theme="light"] #wildDemonHUD,
+      :root:not([data-theme="dark"]) #wildDemonHUD {
+        color: #f8fafc;
+      }
+      html[data-theme="light"] #wildDemonHUD .smart-buff-pill,
+      :root:not([data-theme="dark"]) #wildDemonHUD .smart-buff-pill {
+        background: rgba(15, 23, 42, 0.72) !important;
+        color: #f8fafc !important;
+        border-color: rgba(255, 255, 255, 0.18) !important;
+      }
+      html[data-theme="light"] #btnToggleGuardianWPMLock,
+      html[data-theme="light"] #btnInteractPeerAngel,
+      html[data-theme="light"] .world-ribbon-pill,
+      html[data-theme="light"] #fellowshipAngelName,
+      html[data-theme="light"] #fellowshipAngelStatusPill {
+        color: var(--text) !important;
+        background: var(--card-solid) !important;
+        border-color: var(--border) !important;
+      }
+      html[data-theme="light"] .collapsible-section {
+        background: var(--bg-soft);
+      }
+
+      /* Smooth Modal Entrance & Accessible Focus Rings */
+      .modal-backdrop.open .modal-window {
+        animation: modalIn 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+      }
+      @keyframes modalIn {
+        from { opacity: 0; transform: translateY(8px) scale(0.985); }
+        to { opacity: 1; transform: translateY(0) scale(1); }
+      }
+      .jump-quick-bar {
+        display: flex;
+        gap: 0.5rem;
+        align-items: center;
+      }
+      .jump-quick-bar input {
+        flex: 1;
+        height: 36px;
+        border-radius: 9px;
+        border: 1px solid var(--border);
+        background: var(--bg-soft);
+        color: var(--text);
+        padding: 0 0.75rem;
+        font-size: 0.85rem;
+      }
+      button:focus-visible,
+      select:focus-visible,
+      input:focus-visible,
+      textarea:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+      .ghost-cursor {
+        left: 0;
+        top: 0;
+        will-change: transform;
+        transition: transform 0.12s ease-out, opacity 0.2s ease;
+      }
+
+      @media (max-width: 760px) {
+        .typing-stage {
+          padding: 1.25rem 1.15rem 1.35rem;
+          min-height: 132px;
+        }
+        .verse-reader {
+          font-size: 1.25rem;
+          line-height: 1.75;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        *, *::before, *::after {
+          animation-duration: 0.01ms !important;
+          animation-iteration-count: 1 !important;
+          transition-duration: 0.01ms !important;
+        }
+      }
     </style>
   </head>
   <body data-category="law">
@@ -2112,7 +2382,7 @@
           <div class="brand">
             <img class="brand-logo" src="./logo.svg" alt="" />
             <div>
-              <h1 class="brand-title">Praise the Sun!</h1>
+              <h1 class="brand-title">elespe</h1>
               <p class="brand-sub">Holy Bible Typing Trainer</p>
             </div>
           </div>
@@ -2121,7 +2391,7 @@
             <!-- 1. Version / Translation Selector -->
             <div class="nav-group">
               <span class="nav-label">Version</span>
-              <select id="transSelect" class="trans-select" title="Bible Translation">
+              <select id="transSelect" class="trans-select" title="Bible Translation" aria-label="Bible Translation">
                 <option value="kjv">KJV</option>
                 <option value="esv">ESV</option>
                 <option value="niv">NIV</option>
@@ -2129,6 +2399,7 @@
                 <option value="hcsb">HCSB</option>
                 <option value="asv">ASV</option>
                 <option value="bbe">BBE</option>
+                <option value="rvr1909">RVR1909</option>
               </select>
             </div>
 
@@ -2309,9 +2580,13 @@
                 </div>
               </div>
               <div style="display: flex; align-items: center; gap: 0.45rem;">
-                <button id="btnToggleVoiceMode" class="presence-btn voice-mode-btn" title="Toggle Voice Mode — Speak the verse aloud (Alt+V)">🎙️ Voice</button>
-                <button id="btnToggleSpectator" class="presence-btn" title="Spectate without typing">👁️ Watch</button>
-                <button id="btnRestartVerse" class="btn-restart">↺ Restart</button>
+                <div class="font-size-controls" title="Adjust scripture text size">
+                  <button type="button" id="btnFontSmaller" class="font-size-btn" aria-label="Decrease text size">A−</button>
+                  <button type="button" id="btnFontLarger" class="font-size-btn" aria-label="Increase text size">A+</button>
+                </div>
+                <button type="button" id="btnToggleVoiceMode" class="presence-btn voice-mode-btn" title="Toggle Voice Mode — Speak the verse aloud (Alt+V)">🎙️ Voice</button>
+                <button type="button" id="btnToggleSpectator" class="presence-btn" title="Spectate without typing">👁️ Watch</button>
+                <button type="button" id="btnRestartVerse" class="btn-restart">↺ Restart</button>
               </div>
             </div>
           </div>
@@ -2499,57 +2774,61 @@
 
           <!-- Consolidated Feature & Mode Actions -->
           <div class="bottom-actions">
-            <button id="btnAngels" class="icon-btn" title="Heavenly Angel Scribes & Typist Companions" style="border-color: rgba(56, 189, 248, 0.45); color: #38bdf8;">
+            <button type="button" id="btnAngels" class="icon-btn" title="Heavenly Angel Scribes & Typist Companions">
               <span id="topAngelIcon">👼</span>
               <span id="topAngelLabel">Angel</span>
             </button>
 
-            <button id="btnBossRaid" class="icon-btn" title="Celestial Boss Raid: Big Mike (160 WPM)" style="border-color: rgba(239, 68, 68, 0.45); color: #ef4444;">
+            <button type="button" id="btnBossRaid" class="icon-btn" title="Celestial Boss Raid: Big Mike (160 WPM)">
               <span>⚔️</span>
               <span id="topBossLabel">Boss Raid</span>
             </button>
 
-            <button id="btnDemonTracker" class="icon-btn" title="Demon Tracker (Exorcise 6 wild demons to unlock)" style="border-color: rgba(249, 115, 22, 0.45); color: #f97316;">
+            <button type="button" id="btnDemonTracker" class="icon-btn" title="Demon Tracker (Exorcise 6 wild demons to unlock)">
               <span>🧭</span>
               <span id="topTrackerLabel">Tracker (🔒 0/6)</span>
             </button>
 
-            <button id="btnDailyRace" class="icon-btn" title="Verse of the Day Race" style="border-color: rgba(245, 158, 11, 0.45); color: #f59e0b;">
+            <button type="button" id="btnDailyRace" class="icon-btn" title="Verse of the Day Race">
               <span>⚡</span>
               <span>Race</span>
             </button>
 
-            <button id="btnSanctuary" class="icon-btn" title="Sanctuary Customizations & Scribe Unlocks" style="border-color: rgba(168, 85, 247, 0.45); color: #a855f7;">
+            <div class="bottom-divider"></div>
+
+            <button type="button" id="btnSanctuary" class="icon-btn" title="Sanctuary Customizations & Scribe Unlocks">
               <span>🎨</span>
               <span>Sanctuary</span>
             </button>
 
-            <button id="btnStats" class="icon-btn" title="Analytics & Leaderboards">
+            <button type="button" id="btnStats" class="icon-btn" title="Analytics & Leaderboards">
               <span>📊</span>
               <span>Stats</span>
             </button>
 
-            <button id="btnOpenFavorites" class="icon-btn" title="Favorited Passages">
+            <button type="button" id="btnOpenFavorites" class="icon-btn" title="Favorited Passages">
               <span>⭐</span>
               <span id="favCount">0</span>
             </button>
 
-            <button id="btnOpenBadges" class="icon-btn" title="Trophy Room">
+            <button type="button" id="btnOpenBadges" class="icon-btn" title="Trophy Room">
               <span>🏆</span>
               <span id="badgeCount">0</span>
             </button>
 
-            <button id="btnReflections" class="icon-btn" title="Verse Reflections & Community">
+            <div class="bottom-divider"></div>
+
+            <button type="button" id="btnReflections" class="icon-btn" title="Verse Reflections & Community">
               <span>🕊️</span>
               <span>Reflect</span>
             </button>
 
-            <button id="btnFellowship" class="icon-btn" title="Fellowship Live Chat">
+            <button type="button" id="btnFellowship" class="icon-btn" title="Fellowship Live Chat">
               <span>💬</span>
               <span>Chat</span>
             </button>
 
-            <button id="btnShareCard" class="icon-btn" title="Share streak & passage card">
+            <button type="button" id="btnShareCard" class="icon-btn" title="Share streak & passage card">
               <span>🔗</span>
               <span>Share</span>
             </button>
@@ -2568,6 +2847,10 @@
           <button class="modal-close" data-close="jumpModal">&times;</button>
         </div>
         <div class="modal-body">
+          <div class="jump-quick-bar">
+            <input type="number" id="jumpQuickInput" min="1" placeholder="Jump to verse # (e.g. 23)..." aria-label="Jump to verse number" />
+            <button type="button" id="btnJumpQuickGo" class="icon-btn" style="background: var(--accent); color: #fff; border-color: var(--accent);">Go</button>
+          </div>
           <p style="margin: 0; font-size: 0.85rem; color: var(--muted);">Select a verse in <b id="jumpBookName">Genesis</b>:</p>
           <div id="jumpVerseGrid" class="picker-grid"></div>
         </div>
@@ -3991,7 +4274,7 @@
           }
           focusTyping();
         } else if (e.key === "Escape") {
-          const openModals = document.querySelectorAll(".modal-overlay.open");
+          const openModals = document.querySelectorAll(".modal-backdrop.open");
           if (openModals.length > 0) {
             openModals.forEach((m) => closeModal(m));
           } else if (isZenModeActive || isZenModePinned) {
@@ -3999,6 +4282,25 @@
           }
         }
       });
+
+      // Enhance all modals with ARIA dialog attributes & wire scripture font-size controls
+      document.querySelectorAll(".modal-backdrop .modal-window").forEach((win) => {
+        win.setAttribute("role", "dialog");
+        win.setAttribute("aria-modal", "true");
+      });
+      (() => {
+        let readerSize = parseFloat(localStorage.getItem("reader_font_size") || "1.56");
+        if (isNaN(readerSize) || readerSize < 1.1 || readerSize > 2.4) readerSize = 1.56;
+        const applyReaderSize = () => {
+          document.documentElement.style.setProperty("--reader-font-size", `${readerSize.toFixed(2)}rem`);
+          try { localStorage.setItem("reader_font_size", readerSize.toFixed(2)); } catch (_) {}
+        };
+        applyReaderSize();
+        const btnSm = document.getElementById("btnFontSmaller");
+        const btnLg = document.getElementById("btnFontLarger");
+        if (btnSm) btnSm.onclick = () => { readerSize = Math.max(1.15, readerSize - 0.12); applyReaderSize(); focusTyping(); };
+        if (btnLg) btnLg.onclick = () => { readerSize = Math.min(2.35, readerSize + 0.12); applyReaderSize(); focusTyping(); };
+      })();
 
       window.addEventListener("mousemove", (e) => {
         if (!isZenModeActive || isZenModePinned) {
@@ -4498,6 +4800,7 @@
 
       function clearAllGhostCursors() {
         activeGhosts.forEach((el) => {
+          if (el && el._fadeTimer) clearTimeout(el._fadeTimer);
           if (el && el.remove) el.remove();
         });
         activeGhosts.clear();
@@ -7913,15 +8216,17 @@
         if (charEl) {
           const rect = charEl.getBoundingClientRect();
           const parentRect = typingStage.getBoundingClientRect();
-          gEl.style.left = `${rect.left - parentRect.left + (rect.width / 2)}px`;
-          gEl.style.top = `${rect.top - parentRect.top}px`;
+          const x = Math.round(rect.left - parentRect.left + (rect.width / 2));
+          const y = Math.round(rect.top - parentRect.top);
+          gEl.style.transform = `translate3d(${x}px, ${y}px, 0) translate(-50%, -100%)`;
           gEl.style.display = "inline-flex";
         }
 
-        // Auto-fade after 5s idle
+        // Auto-remove after 5s idle to prevent stale ghost DOM node accumulation
         clearTimeout(gEl._fadeTimer);
         gEl._fadeTimer = setTimeout(() => {
-          gEl.style.display = "none";
+          if (gEl.remove) gEl.remove();
+          if (activeGhosts.get(ghost.uid) === gEl) activeGhosts.delete(ghost.uid);
         }, 5000);
       }
 
@@ -8015,7 +8320,36 @@
         }
       };
 
-      // Jump verse modal
+      // Jump verse modal (batched via DocumentFragment + instant quick-jump input for large books like Psalms)
+      const jumpQuickInput = document.getElementById("jumpQuickInput");
+      const btnJumpQuickGo = document.getElementById("btnJumpQuickGo");
+      const executeQuickJump = () => {
+        if (!jumpQuickInput) return;
+        const targetNum = parseInt(jumpQuickInput.value, 10);
+        const unlocked = getUnlockedVerseCount(selectedBook);
+        const p = bookProgress[selectedBook];
+        const isIntroDone = p ? !!p.introCompleted : false;
+        if (isNaN(targetNum) || targetNum < 1 || targetNum > totalVersesInBook) {
+          showToast("Invalid Verse", `Enter a number between 1 and ${totalVersesInBook}.`, "⚠️");
+          return;
+        }
+        if (!isIntroDone || targetNum > unlocked) {
+          showToast("Verse Locked", `Complete verses up to #${Math.max(1, unlocked)} first.`, "🔒");
+          return;
+        }
+        safeWsSend({ type: "jump_verse", number: targetNum });
+        closeModal(jumpModal);
+      };
+      if (btnJumpQuickGo) btnJumpQuickGo.onclick = executeQuickJump;
+      if (jumpQuickInput) {
+        jumpQuickInput.onkeydown = (ev) => {
+          if (ev.key === "Enter") {
+            ev.preventDefault();
+            executeQuickJump();
+          }
+        };
+      }
+
       verseRefBtn.onclick = () => {
         if (currentMode !== "verse") return;
         document.getElementById("jumpBookName").textContent = displayBookName(selectedBook || "");
@@ -8024,25 +8358,33 @@
         const unlocked = getUnlockedVerseCount(selectedBook);
         const p = bookProgress[selectedBook];
         const isIntroDone = p ? !!p.introCompleted : false;
+        if (jumpQuickInput) {
+          jumpQuickInput.value = "";
+          jumpQuickInput.max = String(Math.max(1, totalVersesInBook));
+          jumpQuickInput.placeholder = `Jump to verse # (1–${totalVersesInBook})...`;
+        }
 
+        const frag = document.createDocumentFragment();
         for (let i = 1; i <= totalVersesInBook; i++) {
           const btn = document.createElement("button");
+          btn.type = "button";
           const isUnlocked = isIntroDone && (i <= unlocked);
 
           if (isUnlocked) {
             btn.className = "picker-btn" + (i === currentVerseNum ? " active" : "");
             btn.textContent = i;
             btn.onclick = () => {
-              ws.send(JSON.stringify({ type: "jump_verse", number: i }));
+              safeWsSend({ type: "jump_verse", number: i });
               closeModal(jumpModal);
             };
           } else {
             btn.className = "picker-btn locked";
             btn.disabled = true;
-            btn.innerHTML = `<span>${i}</span> 🔒`;
+            btn.textContent = `${i} 🔒`;
           }
-          grid.appendChild(btn);
+          frag.appendChild(btn);
         }
+        grid.appendChild(frag);
         openModal(jumpModal);
       };
 
