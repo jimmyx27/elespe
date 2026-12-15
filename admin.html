@@ -1102,8 +1102,8 @@
                 <input type="text" id="secNewUsername" value="admin" required />
               </div>
               <div class="form-group">
-                <label>New Admin Password (min 8 chars)</label>
-                <input type="password" id="secNewPassword" minlength="8" required />
+                <label>New Admin Password (min 12 chars)</label>
+                <input type="password" id="secNewPassword" minlength="12" required />
               </div>
               <button type="submit" class="btn btn-sm btn-success">🔒 Update Credentials &amp; Revoke Other Sessions</button>
             </form>
@@ -1614,6 +1614,10 @@
     function populateSpawnRankDropdown(demonTypes) {
       const sel = document.getElementById("spawnRank");
       if (!sel || !Array.isArray(demonTypes) || !demonTypes.length) return;
+      if (document.activeElement === sel) return;
+      const sig = demonTypes.map(dt => `${dt.rank}|${dt.icon}|${dt.name}`).join(",");
+      if (sel.dataset.sig === sig) return;
+      sel.dataset.sig = sig;
       const cur = sel.value || "fiend";
       sel.replaceChildren(...demonTypes.map(dt=>{const o=document.createElement('option'); o.value=dt.rank||''; o.selected=dt.rank===cur; o.textContent=`${dt.icon||"😈"} ${dt.name||""} (${dt.rank||""})`; return o;}));
     }
@@ -1659,8 +1663,8 @@
         addField("Title / Lore",`dt_${r}_title`,dt.title||"");
         addField("Icon Emoji",`dt_${r}_icon`,dt.icon||"😈");
         addField("Color (Hex)",`dt_${r}_color`,dt.color||"#ef4444");
-        addPair("Base Level & Max Level",`dt_${r}_base_level`,dt.base_level||1,`dt_${r}_max_level`,dt.max_level||5,{min:1,max:99},{min:1,max:99});
-        addPair("Duel WPM (Base & +/Lv)",`dt_${r}_wpm`,baseWpm,`dt_${r}_wpm_per_level`,wpmStep,{min:5,max:300},{min:0,max:50});
+        addPair("Base Level & Max Level",`dt_${r}_level`,dt.level||1,`dt_${r}_max_level`,dt.max_level||5,{min:1,max:99},{min:1,max:99});
+        addPair("Duel WPM (Base & +/Lv)",`dt_${r}_base_wpm`,baseWpm,`dt_${r}_wpm_per_level`,wpmStep,{min:5,max:300},{min:0,max:50});
         addPair("Wild WPM (Min–Max)",`dt_${r}_wild_min_wpm`,dt.wild_min_wpm||10,`dt_${r}_wild_max_wpm`,dt.wild_max_wpm||22,{min:4,max:200},{min:4,max:200});
         addPair("Wild Base HP & HP/Lv",`dt_${r}_wild_base_hp`,dt.wild_base_hp||100,`dt_${r}_wild_hp_per_level`,dt.wild_hp_per_level!==undefined?dt.wild_hp_per_level:60,{min:10,max:20000},{min:0,max:5000});
         addField("Wild Spawn Weight",`dt_${r}_spawn_weight`,dt.spawn_weight!==undefined?dt.spawn_weight:1,"number",{min:0,max:100});
@@ -1676,7 +1680,7 @@
       if(!(demonTypes||[]).length) container.replaceChildren(el("div",{style:"color:var(--muted); font-size:0.85rem;",text:"No demon types loaded from server."}));
     }
 
-    function readDemonTypeCard(rank) {    function readDemonTypeCard(rank) {
+    function readDemonTypeCard(rank) {
       const getStr = (suffix, def = "") => {
         const el = document.getElementById(`dt_${rank}_${suffix}`);
         return el ? el.value.trim() : def;
@@ -1907,7 +1911,12 @@
 
     document.getElementById("btnExportSnapshot").onclick = () => {
       if (!lastDashboardData) return;
-      const blob = new Blob([JSON.stringify(lastDashboardData, null, 2)], { type: "application/json" });
+      const sanitized = JSON.parse(JSON.stringify(lastDashboardData));
+      delete sanitized.csrf_token;
+      if (sanitized.debug && Array.isArray(sanitized.debug.active_sessions)) {
+        sanitized.debug.active_sessions = sanitized.debug.active_sessions.map(({ token_prefix, ...rest }) => rest);
+      }
+      const blob = new Blob([JSON.stringify(sanitized, null, 2)], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -1949,7 +1958,11 @@
 
     // Logout
     document.getElementById("btnLogout").onclick = async () => {
-      await fetch("/api/admin/logout", { method: "POST", credentials: "same-origin" });
+      await fetch("/api/admin/logout", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: csrfToken ? { "X-CSRF-Token": csrfToken } : {}
+      });
       csrfToken = "";
       showLoginView();
     };
@@ -1991,10 +2004,17 @@
       } catch (_) {
         showLoginView();
       }
-      refreshTimer = setInterval(() => {
+      let dashboardInFlight = false;
+      refreshTimer = setInterval(async () => {
         const auto = document.getElementById("autoRefreshToggle");
+        if (document.hidden || dashboardInFlight) return;
         if (auto && auto.checked && document.getElementById("consoleView").style.display !== "none") {
-          loadDashboard(false);
+          dashboardInFlight = true;
+          try {
+            await loadDashboard(false);
+          } finally {
+            dashboardInFlight = false;
+          }
         }
       }, 5000);
     })();

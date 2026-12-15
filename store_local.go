@@ -158,14 +158,80 @@ func progressKey(translation, bookName string) string {
 	return translation + ":" + bookName
 }
 
+func (s *localStore) UserExists(ctx context.Context, uid string) bool {
+	if uid == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.data.Accounts[uid]; ok {
+		return true
+	}
+	if _, ok := s.data.Streaks[uid]; ok {
+		return true
+	}
+	if _, ok := s.data.Progress[uid]; ok {
+		return true
+	}
+	if _, ok := s.data.SanctuarySettings[uid]; ok {
+		return true
+	}
+	return false
+}
+
+func (s *localStore) ReconcileSyncedVerses(ctx context.Context, uid string, targetTotalVerses int) (*UserStreak, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	today := time.Now().UTC().Format("2006-01-02")
+	st, ok := s.data.Streaks[uid]
+	if !ok {
+		st = &UserStreak{
+			UID:            uid,
+			CurrentStreak:  0,
+			LongestStreak:  0,
+			LastActiveDate: "",
+		}
+		s.data.Streaks[uid] = st
+	}
+	if targetTotalVerses > st.TotalVersesTyped {
+		diff := targetTotalVerses - st.TotalVersesTyped
+		st.TotalVersesTyped = targetTotalVerses
+		st.TotalCharsTyped += diff * 100
+		st.TotalSeconds += diff * 4
+		if st.LastActiveDate != today {
+			st.LastActiveDate = today
+			st.TodayVersesCount = diff
+			if st.CurrentStreak == 0 {
+				st.CurrentStreak = 1
+			}
+			if st.CurrentStreak > st.LongestStreak {
+				st.LongestStreak = st.CurrentStreak
+			}
+		} else {
+			st.TodayVersesCount += diff
+			if st.CurrentStreak == 0 {
+				st.CurrentStreak = 1
+				if st.LongestStreak < 1 {
+					st.LongestStreak = 1
+				}
+			}
+		}
+		if err := s.save(); err != nil {
+			return nil, err
+		}
+	}
+	cp := *st
+	return &cp, nil
+}
+
 func (s *localStore) EnsureUser(ctx context.Context, uid string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.data.Accounts[uid]; !ok {
 		s.data.Accounts[uid] = &UserAccount{
 			UID:         uid,
-			Username:    "guest_" + uid[:min(len(uid), 6)],
-			DisplayName: "Typist " + uid[:min(len(uid), 4)],
+			Username:    "guest_" + truncateRunes(uid, 6),
+			DisplayName: "Typist " + truncateRunes(uid, 4),
 			AvatarColor: "#6366f1",
 			CreatedAt:   time.Now().UTC(),
 			LastActive:  time.Now().UTC(),
@@ -401,13 +467,13 @@ func (s *localStore) GetStreak(ctx context.Context, uid string) (*UserStreak, er
 
 	streak, ok := s.data.Streaks[uid]
 	if !ok {
-		nowDate := time.Now().UTC().Format("2006-01-02")
 		newStreak := &UserStreak{
 			UID:            uid,
-			LastActiveDate: nowDate,
+			LastActiveDate: "",
 		}
 		s.data.Streaks[uid] = newStreak
-		return newStreak, nil
+		cp := *newStreak
+		return &cp, nil
 	}
 	res := *streak
 	return &res, nil
@@ -428,6 +494,12 @@ func (s *localStore) RecordVerseCompleted(ctx context.Context, uid string, chars
 
 	if streak.LastActiveDate == today {
 		streak.TodayVersesCount++
+		if streak.CurrentStreak == 0 {
+			streak.CurrentStreak = 1
+			if streak.LongestStreak < 1 {
+				streak.LongestStreak = 1
+			}
+		}
 	} else if streak.LastActiveDate == yesterday {
 		streak.CurrentStreak++
 		streak.TodayVersesCount = 1
@@ -590,6 +662,7 @@ func (s *localStore) UpdateProfile(ctx context.Context, uid, displayName, avatar
 		}
 		s.data.Accounts[uid] = acc
 	}
+	displayName = sanitizeDisplayName(displayName)
 	if displayName != "" {
 		acc.DisplayName = displayName
 	}
@@ -704,6 +777,9 @@ func (s *localStore) mergeUserProgressLocked(targetUID, sourceUID string) {
 			if srcStreak.LongestStreak > tgtStreak.LongestStreak {
 				tgtStreak.LongestStreak = srcStreak.LongestStreak
 			}
+			if srcStreak.LastActiveDate > tgtStreak.LastActiveDate {
+				tgtStreak.LastActiveDate = srcStreak.LastActiveDate
+			}
 			tgtStreak.TotalVersesTyped += srcStreak.TotalVersesTyped
 			tgtStreak.TotalCharsTyped += srcStreak.TotalCharsTyped
 			tgtStreak.TotalSeconds += srcStreak.TotalSeconds
@@ -789,6 +865,14 @@ func (s *localStore) mergeUserProgressLocked(targetUID, sourceUID string) {
 			s.data.SanctuarySettings[targetUID] = tgtSanctuary
 		}
 	}
+
+	// 9. Clear source guest's transferable state so re-merging the same guest UID is strictly idempotent
+	delete(s.data.Progress, sourceUID)
+	delete(s.data.Favorites, sourceUID)
+	delete(s.data.Badges, sourceUID)
+	delete(s.data.Streaks, sourceUID)
+	delete(s.data.UserVerseCompletions, sourceUID)
+	delete(s.data.SanctuarySettings, sourceUID)
 }
 
 // ---- Verse Comments & Reflection Implementation ----
@@ -1237,7 +1321,7 @@ func (s *localStore) GetCustomizations(ctx context.Context, uid string) (*Sanctu
 	defer s.mu.Unlock()
 
 	if cfg, ok := s.data.SanctuarySettings[uid]; ok {
-		cCopy := cfg
+		cCopy := cloneSanctuarySettings(cfg)
 		if cCopy.GuardianLevel < 1 {
 			cCopy.GuardianLevel = 1
 		}
@@ -1292,7 +1376,7 @@ func (s *localStore) SaveCustomizations(ctx context.Context, uid string, setting
 		settings.PassageBurstDamage = GetDemonSyncBalance().PassageBurstBaseDamage
 	}
 	settings.TrackerUnlocked = settings.DemonsDefeated >= 6
-	s.data.SanctuarySettings[uid] = settings
+	s.data.SanctuarySettings[uid] = cloneSanctuarySettings(settings)
 	return s.save()
 }
 
@@ -1582,23 +1666,24 @@ func (s *localStore) GetBossRaidForLevel(ctx context.Context, level int, isDemon
 			existing.BossName = "Big Mike"
 		}
 		s.data.BossRaid = existing
-		res := *existing
+		res := cloneBossRaid(*existing)
 		return &res, nil
 	}
 	if s.data.BossRaid != nil && s.data.BossRaid.Level == level && s.data.BossRaid.IsDemonBoss == isDemon {
 		if s.data.BossRaid.BossName == "Archangel Michael" {
 			s.data.BossRaid.BossName = "Big Mike"
 		}
-		cp := *s.data.BossRaid
-		s.data.BossRaids[def.ID] = &cp
-		s.data.BossRaid = &cp
-		return &cp, nil
+		stored := cloneBossRaid(*s.data.BossRaid)
+		s.data.BossRaids[def.ID] = &stored
+		s.data.BossRaid = &stored
+		res := cloneBossRaid(stored)
+		return &res, nil
 	}
 
 	s.data.BossRaids[def.ID] = def
 	s.data.BossRaid = def
 	_ = s.save()
-	res := *def
+	res := cloneBossRaid(*def)
 	return &res, nil
 }
 

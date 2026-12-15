@@ -275,7 +275,8 @@ func initAdminSystem(configDir string) *AdminManager {
 		} else {
 			log.Printf("[Admin] ignoring ADMIN_PASSWORD/ADMIN_TOKEN: %v", err)
 		}
-	} else if mgr.passwordHash == "" {
+	}
+	if mgr.passwordHash == "" {
 		passFile := filepath.Join(configDir, "admin_password.txt")
 		defaultPass := ""
 		if existing, err := os.ReadFile(passFile); err == nil && len(strings.TrimSpace(string(existing))) >= 12 {
@@ -365,14 +366,14 @@ func (m *AdminManager) applyOptionsToSubsystemsLocked() {
 			dm.SetDevil24_7Config(m.options.Devil24_7Rank, lvl)
 		}
 	}
-	if globalAngelManager != nil {
+	if am := getGlobalAngelManager(); am != nil {
 		if m.options.GlobalAngelRank != "" {
-			globalAngelManager.SetGlobalAngelRank(m.options.GlobalAngelRank)
+			am.SetGlobalAngelRank(m.options.GlobalAngelRank)
 		}
 		if m.options.GlobalAngelWPM > 0 {
-			globalAngelManager.mu.RLock()
-			ga := globalAngelManager.globalAngel
-			globalAngelManager.mu.RUnlock()
+			am.mu.RLock()
+			ga := am.globalAngel
+			am.mu.RUnlock()
 			if ga != nil {
 				ga.mu.Lock()
 				ga.Info.WPM = m.options.GlobalAngelWPM
@@ -382,17 +383,31 @@ func (m *AdminManager) applyOptionsToSubsystemsLocked() {
 	}
 }
 
+func isTrustedProxyRequest(r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil || host == "" {
+		host = r.RemoteAddr
+	}
+	return host == "127.0.0.1" || host == "::1" || strings.EqualFold(os.Getenv("TRUST_PROXY"), "true")
+}
+
 func getClientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil || host == "" {
 		host = r.RemoteAddr
 	}
-	trustProxy := host == "127.0.0.1" || host == "::1" || strings.EqualFold(os.Getenv("TRUST_PROXY"), "true")
-	if trustProxy {
+	if isTrustedProxyRequest(r) {
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" && net.ParseIP(xri) != nil {
+			return xri
+		}
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 			parts := strings.Split(xff, ",")
-			if candidate := strings.TrimSpace(parts[0]); candidate != "" {
-				return candidate
+			// Walk from right to left to select the last (proxy-appended) valid IP rather than client-spoofable parts[0]
+			for i := len(parts) - 1; i >= 0; i-- {
+				candidate := strings.TrimSpace(parts[i])
+				if candidate != "" && net.ParseIP(candidate) != nil {
+					return candidate
+				}
 			}
 		}
 	}
@@ -415,46 +430,68 @@ func writeAdminJSON(w http.ResponseWriter, status int, payload any) {
 }
 
 func (m *AdminManager) authenticateRequest(r *http.Request, requireCSRF bool) (*adminSession, bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	now := time.Now().UTC()
-	for tok, sess := range m.sessions {
+
+	// Fast path under RLock: validate token and detect if any expired sessions need cleanup
+	m.mu.RLock()
+	hasExpired := false
+	for _, sess := range m.sessions {
 		if now.After(sess.ExpiresAt) {
-			delete(m.sessions, tok)
+			hasExpired = true
+			break
 		}
 	}
 
-	// 1. Check Authorization: Bearer <token> or X-Admin-Token header
+	var matched *adminSession
+	matchedByCookie := false
+
 	authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
 	if strings.HasPrefix(strings.ToLower(authHeader), "bearer ") {
 		tok := strings.TrimSpace(authHeader[7:])
-		if sess, ok := m.sessions[tok]; ok && now.Before(sess.ExpiresAt) {
-			return &sess, true
+		if sess, ok := m.sessions[tok]; ok && !now.After(sess.ExpiresAt) {
+			sCopy := sess
+			matched = &sCopy
 		}
 	}
-	if headerTok := strings.TrimSpace(r.Header.Get("X-Admin-Token")); headerTok != "" {
-		if sess, ok := m.sessions[headerTok]; ok && now.Before(sess.ExpiresAt) {
-			return &sess, true
+	if matched == nil {
+		if headerTok := strings.TrimSpace(r.Header.Get("X-Admin-Token")); headerTok != "" {
+			if sess, ok := m.sessions[headerTok]; ok && !now.After(sess.ExpiresAt) {
+				sCopy := sess
+				matched = &sCopy
+			}
 		}
+	}
+	if matched == nil {
+		if cookie, err := r.Cookie(adminCookieName); err == nil && cookie.Value != "" {
+			if sess, ok := m.sessions[cookie.Value]; ok && !now.After(sess.ExpiresAt) {
+				sCopy := sess
+				matched = &sCopy
+				matchedByCookie = true
+			}
+		}
+	}
+	m.mu.RUnlock()
+
+	if hasExpired {
+		m.mu.Lock()
+		for tok, sess := range m.sessions {
+			if now.After(sess.ExpiresAt) {
+				delete(m.sessions, tok)
+			}
+		}
+		m.mu.Unlock()
 	}
 
-	// 2. Check HttpOnly session cookie
-	cookie, err := r.Cookie(adminCookieName)
-	if err != nil || cookie.Value == "" {
+	if matched == nil {
 		return nil, false
 	}
-	sess, ok := m.sessions[cookie.Value]
-	if !ok || now.After(sess.ExpiresAt) {
-		return nil, false
-	}
-	if requireCSRF {
+	if matchedByCookie && requireCSRF {
 		csrf := strings.TrimSpace(r.Header.Get("X-CSRF-Token"))
-		if subtle.ConstantTimeCompare([]byte(csrf), []byte(sess.CSRFToken)) != 1 {
+		if subtle.ConstantTimeCompare([]byte(csrf), []byte(matched.CSRFToken)) != 1 {
 			return nil, false
 		}
 	}
-	return &sess, true
+	return matched, true
 }
 
 func (m *AdminManager) handleAdminPage(w http.ResponseWriter, r *http.Request) {
@@ -490,6 +527,7 @@ func (m *AdminManager) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	ip := getClientIP(r)
 	var req struct {
 		Username string `json:"username"`
@@ -500,15 +538,16 @@ func (m *AdminManager) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	now := time.Now().UTC()
+
+	// Phase 1: check lockout and snapshot credentials under lock, then release before bcrypt!
+	m.mu.Lock()
 	tracker, exists := m.failedAttempts[ip]
 	if exists {
 		if now.Before(tracker.LockedUntil) {
 			remaining := int(math.Ceil(tracker.LockedUntil.Sub(now).Seconds()))
 			m.recordAuditLocked(req.Username, ip, "login_locked", fmt.Sprintf("Blocked login attempt during lockout (%ds remaining)", remaining))
+			m.mu.Unlock()
 			writeAdminJSON(w, http.StatusTooManyRequests, map[string]any{
 				"error":               fmt.Sprintf("Too many failed login attempts. Try again in %d seconds.", remaining),
 				"retry_after_seconds": remaining,
@@ -517,46 +556,65 @@ func (m *AdminManager) handleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		if now.Sub(tracker.FirstFailed) > adminLockoutWindow {
 			delete(m.failedAttempts, ip)
-			tracker = nil
 		}
 	}
+	expectedUser := m.username
+	expectedHash := m.passwordHash
+	m.mu.Unlock()
 
 	inputUser := strings.TrimSpace(req.Username)
 	if inputUser == "" {
 		inputUser = "admin"
 	}
-	userMatch := subtle.ConstantTimeCompare([]byte(inputUser), []byte(m.username)) == 1
-	passMatch := verifyAdminPassword(m.passwordHash, req.Password)
+	userMatch := subtle.ConstantTimeCompare([]byte(inputUser), []byte(expectedUser)) == 1
+	// Run expensive bcrypt comparison OUTSIDE m.mu so game server readers (GetOptions) are never stalled
+	passMatch := verifyAdminPassword(expectedHash, req.Password)
+
+	// Phase 2: record outcome under lock
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now = time.Now().UTC()
 
 	if !userMatch || !passMatch {
-		if len(m.failedAttempts) > 1024 {
+		if len(m.failedAttempts) >= 1024 {
+			var oldestKey string
+			var oldestTime time.Time
 			for k, tr := range m.failedAttempts {
 				if now.Sub(tr.FirstFailed) > adminLockoutWindow && now.After(tr.LockedUntil) {
 					delete(m.failedAttempts, k)
+					continue
+				}
+				if oldestKey == "" || tr.FirstFailed.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = tr.FirstFailed
 				}
 			}
+			if len(m.failedAttempts) >= 1024 && oldestKey != "" {
+				delete(m.failedAttempts, oldestKey)
+			}
 		}
-		if tracker == nil {
-			tracker = &loginAttemptTracker{
+		tr := m.failedAttempts[ip]
+		if tr == nil || now.Sub(tr.FirstFailed) > adminLockoutWindow {
+			tr = &loginAttemptTracker{
 				Failures:    1,
 				FirstFailed: now,
 			}
-			m.failedAttempts[ip] = tracker
+			m.failedAttempts[ip] = tr
 		} else {
-			tracker.Failures++
+			tr.Failures++
 		}
-		if tracker.Failures >= adminMaxFailedLogins {
-			tracker.LockedUntil = now.Add(adminLockoutWindow)
-			m.recordAuditLocked(inputUser, ip, "login_lockout", fmt.Sprintf("IP locked out after %d failed attempts", tracker.Failures))
+		if tr.Failures >= adminMaxFailedLogins {
+			tr.LockedUntil = now.Add(adminLockoutWindow)
+			m.recordAuditLocked(inputUser, ip, "login_lockout", fmt.Sprintf("IP locked out after %d failed attempts", tr.Failures))
 			writeAdminJSON(w, http.StatusTooManyRequests, map[string]any{
 				"error": "Too many failed login attempts. Locked out for 5 minutes.",
 			})
 			return
 		}
-		m.recordAuditLocked(inputUser, ip, "login_failed", fmt.Sprintf("Invalid credentials (attempt %d/%d)", tracker.Failures, adminMaxFailedLogins))
+		m.recordAuditLocked(inputUser, ip, "login_failed", fmt.Sprintf("Invalid credentials (attempt %d/%d)", tr.Failures, adminMaxFailedLogins))
 		writeAdminJSON(w, http.StatusUnauthorized, map[string]any{
 			"error":              "Invalid admin username or password",
-			"remaining_attempts": adminMaxFailedLogins - tracker.Failures,
+			"remaining_attempts": adminMaxFailedLogins - tr.Failures,
 		})
 		return
 	}
@@ -577,39 +635,47 @@ func (m *AdminManager) handleLogin(w http.ResponseWriter, r *http.Request) {
 	m.sessions[token] = sess
 	m.recordAuditLocked(m.username, ip, "login_success", "Admin session established")
 
+	isSecure := r.TLS != nil || (isTrustedProxyRequest(r) && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"))
 	http.SetCookie(w, &http.Cookie{
 		Name:     adminCookieName,
 		Value:    token,
-		Path:     "/",
+		Path:     "/api/admin",
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
-		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
+		Secure:   isSecure,
 		Expires:  sess.ExpiresAt,
 	})
 
 	writeAdminJSON(w, http.StatusOK, map[string]any{
 		"authenticated": true,
 		"username":      sess.Username,
-		"token":         sess.Token,
 		"csrf_token":    sess.CSRFToken,
 		"expires_at":    sess.ExpiresAt,
 	})
 }
 
 func (m *AdminManager) handleLogout(w http.ResponseWriter, r *http.Request) {
-	sess, ok := m.authenticateRequest(r, false)
-	if ok && sess != nil {
-		m.mu.Lock()
-		delete(m.sessions, sess.Token)
-		m.recordAuditLocked(sess.Username, getClientIP(r), "logout", "Admin session terminated")
-		m.mu.Unlock()
+	if r.Method != http.MethodPost {
+		writeAdminJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method not allowed"})
+		return
 	}
+	sess, ok := m.authenticateRequest(r, true)
+	if !ok || sess == nil {
+		writeAdminJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
+		return
+	}
+	m.mu.Lock()
+	delete(m.sessions, sess.Token)
+	m.recordAuditLocked(sess.Username, getClientIP(r), "logout", "Admin session terminated")
+	m.mu.Unlock()
+	isSecure := r.TLS != nil || (isTrustedProxyRequest(r) && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"))
 	http.SetCookie(w, &http.Cookie{
 		Name:     adminCookieName,
 		Value:    "",
-		Path:     "/",
+		Path:     "/api/admin",
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
+		Secure:   isSecure,
 		MaxAge:   -1,
 	})
 	writeAdminJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -626,6 +692,7 @@ func (m *AdminManager) handleChangePassword(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var req struct {
 		CurrentPassword string `json:"current_password"`
 		NewUsername     string `json:"new_username"`
@@ -641,11 +708,14 @@ func (m *AdminManager) handleChangePassword(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.mu.RLock()
+	curHash := m.passwordHash
+	m.mu.RUnlock()
 
-	if !verifyAdminPassword(m.passwordHash, req.CurrentPassword) {
+	if !verifyAdminPassword(curHash, req.CurrentPassword) {
+		m.mu.Lock()
 		m.recordAuditLocked(sess.Username, getClientIP(r), "password_change_failed", "Current password verification failed")
+		m.mu.Unlock()
 		writeAdminJSON(w, http.StatusForbidden, map[string]any{"error": "Current password is incorrect"})
 		return
 	}
@@ -655,6 +725,10 @@ func (m *AdminManager) handleChangePassword(w http.ResponseWriter, r *http.Reque
 		writeAdminJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	if newU := strings.TrimSpace(req.NewUsername); newU != "" {
 		m.username = newU
 	}
@@ -704,6 +778,7 @@ func (m *AdminManager) handleConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var incoming AdminRuntimeOptions
 	if err := json.NewDecoder(r.Body).Decode(&incoming); err != nil {
 		writeAdminJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON payload: " + err.Error()})
@@ -977,8 +1052,9 @@ func collectAdminAnalytics(ctx context.Context) AdminAnalyticsSnapshot {
 			chars    int
 			wpmSum   int
 		})
+		trendNow := time.Now().UTC()
 		for i := 13; i >= 0; i-- {
-			d := time.Now().UTC().AddDate(0, 0, -i).Format("2006-01-02")
+			d := trendNow.AddDate(0, 0, -i).Format("2006-01-02")
 			dailyStats[d] = &struct {
 				sessions int
 				chars    int
@@ -1083,8 +1159,12 @@ func collectAdminAnalytics(ctx context.Context) AdminAnalyticsSnapshot {
 		}
 
 		for i := 13; i >= 0; i-- {
-			d := time.Now().UTC().AddDate(0, 0, -i).Format("2006-01-02")
+			d := trendNow.AddDate(0, 0, -i).Format("2006-01-02")
 			ds := dailyStats[d]
+			if ds == nil {
+				snap.DailyTrend = append(snap.DailyTrend, AdminDailyActivity{Date: d})
+				continue
+			}
 			avg := 0
 			if ds.sessions > 0 {
 				avg = ds.wpmSum / ds.sessions
@@ -1529,7 +1609,7 @@ func (m *AdminManager) handleAction(w http.ResponseWriter, r *http.Request) {
 		UID                string    `json:"uid"`
 		GuardianLevel      int       `json:"guardian_level"`
 		GuardianPower      int       `json:"guardian_power"`
-		DemonsDefeated     int       `json:"demons_defeated"`
+		DemonsDefeated     *int      `json:"demons_defeated,omitempty"`
 		SummonTokens       *int      `json:"summon_tokens,omitempty"`
 		PassageBurstDamage int       `json:"passage_burst_damage"`
 		CommentID          int       `json:"comment_id"`
@@ -1537,6 +1617,7 @@ func (m *AdminManager) handleAction(w http.ResponseWriter, r *http.Request) {
 		DemonType          DemonInfo `json:"demon_type"`
 		ApplyToActiveWild  bool      `json:"apply_to_active_wild"`
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeAdminJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body"})
 		return
@@ -1766,8 +1847,8 @@ func (m *AdminManager) handleAction(w http.ResponseWriter, r *http.Request) {
 		if req.GuardianPower > 0 {
 			customs.GuardianPower = req.GuardianPower
 		}
-		if req.DemonsDefeated >= 0 {
-			customs.DemonsDefeated = req.DemonsDefeated
+		if req.DemonsDefeated != nil && *req.DemonsDefeated >= 0 {
+			customs.DemonsDefeated = *req.DemonsDefeated
 			customs.TrackerUnlocked = customs.DemonsDefeated >= 6
 		}
 		if req.PassageBurstDamage > 0 {
@@ -2119,7 +2200,7 @@ func (m *DemonManager) SpawnAdminCustomWildDemon(book string, ch, v int, rank st
 
 	now := time.Now().UTC()
 	demon := &WildDemon{
-		ID:          fmt.Sprintf("wild-admin-%d", now.UnixNano()%1000000),
+		ID:          nextWildDemonID("wild-admin"),
 		Rank:        rank,
 		Level:       level,
 		MaxLevel:    maxLvl,

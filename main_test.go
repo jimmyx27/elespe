@@ -402,7 +402,7 @@ func TestAccountRegistrationLoginAndProgressMerge(t *testing.T) {
 	})
 
 	// 2. User registers an account and claims progress
-	acc, err := ls.RegisterAccount(ctx, "brother_david", "david@example.com", mustHashPassword(t, "sacredpass123"), "David", "#3b82f6", anonUID)
+	acc, err := ls.RegisterAccount(ctx, "brother_david", "david@example.com", "sacredpass123", "David", "#3b82f6", anonUID)
 	if err != nil {
 		t.Fatalf("Failed to register account: %v", err)
 	}
@@ -432,7 +432,7 @@ func TestAccountRegistrationLoginAndProgressMerge(t *testing.T) {
 	}
 
 	// 4. Test Login
-	loggedIn, err := ls.LoginAccount(ctx, "brother_david", mustHashPassword(t, "sacredpass123"), "")
+	loggedIn, err := ls.LoginAccount(ctx, "brother_david", "sacredpass123", "")
 	if err != nil || loggedIn.UID != acc.UID {
 		t.Errorf("Login failed: %v", err)
 	}
@@ -447,7 +447,7 @@ func TestAccountRegistrationLoginAndProgressMerge(t *testing.T) {
 	_, _ = ls.AwardBadge(ctx, anon2, Badge{ID: "verse_25", Name: "25 Verses"})
 
 	// Login and merge anon2
-	merged, err := ls.LoginAccount(ctx, "brother_david", mustHashPassword(t, "sacredpass123"), anon2)
+	merged, err := ls.LoginAccount(ctx, "brother_david", "sacredpass123", anon2)
 	if err != nil {
 		t.Fatalf("Login with merge failed: %v", err)
 	}
@@ -1040,10 +1040,12 @@ func TestWebSocketSanctuaryAndAngelIntegration(t *testing.T) {
 		t.Errorf("Expected 5 angels in angels_list, got %d", len(angelMsg.Angels))
 	}
 
-	// 3. Save sanctuary customization (grant 1 Summon Token on server store to test Big Mike summoning)
+	// 3. Save sanctuary customization (grant 1 Summon Token + unlock progression on server store)
 	srvSanct, _ := ls.GetCustomizations(context.Background(), "sanctuary_tester")
 	srvSanct.SummonTokens = 1
 	_ = ls.SaveCustomizations(context.Background(), "sanctuary_tester", *srvSanct)
+	_, _ = ls.ReconcileSyncedVerses(context.Background(), "sanctuary_tester", 100)
+	_ = ls.RecordTypingSession(context.Background(), "sanctuary_tester", "kjv", "Genesis", 300, 300, 90, 40.0)
 
 	newSettings := SanctuarySettings{
 		TextColor:    "amethyst",
@@ -2689,8 +2691,11 @@ func TestAdminConsoleSecurityAndLiveOperations(t *testing.T) {
 	if err := json.NewDecoder(loginResp.Body).Decode(&loginData); err != nil {
 		t.Fatal(err)
 	}
-	if !loginData.Authenticated || loginData.Token == "" || loginData.CSRFToken == "" {
-		t.Fatalf("Expected authenticated token and csrf_token, got %+v", loginData)
+	if !loginData.Authenticated || loginData.CSRFToken == "" {
+		t.Fatalf("Expected authenticated=true and csrf_token, got %+v", loginData)
+	}
+	if loginData.Token != "" {
+		t.Errorf("Expected login JSON not to leak raw HttpOnly session token, got %q", loginData.Token)
 	}
 
 	var sessionCookie *http.Cookie
@@ -2700,9 +2705,10 @@ func TestAdminConsoleSecurityAndLiveOperations(t *testing.T) {
 			break
 		}
 	}
-	if sessionCookie == nil || !sessionCookie.HttpOnly {
-		t.Fatalf("Expected HttpOnly %s cookie to be set", adminCookieName)
+	if sessionCookie == nil || !sessionCookie.HttpOnly || sessionCookie.Path != "/api/admin" {
+		t.Fatalf("Expected HttpOnly %s cookie scoped to /api/admin, got %+v", adminCookieName, sessionCookie)
 	}
+	bearerToken := sessionCookie.Value
 
 	// 5. Verify CSRF protection when using cookie auth on state-mutating POST
 	noCsrfReq, _ := http.NewRequest(http.MethodPost, server.URL+"/api/admin/config/reset", strings.NewReader(`{}`))
@@ -2754,7 +2760,7 @@ func TestAdminConsoleSecurityAndLiveOperations(t *testing.T) {
 
 	// 7. Verify /api/admin/dashboard returns analytics and debug info
 	dashReq, _ := http.NewRequest(http.MethodGet, server.URL+"/api/admin/dashboard", nil)
-	dashReq.Header.Set("Authorization", "Bearer "+loginData.Token)
+	dashReq.Header.Set("Authorization", "Bearer "+bearerToken)
 	dashResp, err := http.DefaultClient.Do(dashReq)
 	if err != nil {
 		t.Fatal(err)
@@ -2780,7 +2786,7 @@ func TestAdminConsoleSecurityAndLiveOperations(t *testing.T) {
 	// 8. Verify live admin action (spawn_demon & slay_demon)
 	actReq, _ := http.NewRequest(http.MethodPost, server.URL+"/api/admin/action", strings.NewReader(`{"action":"spawn_demon","book_name":"Genesis","chapter":1,"verse":3,"rank":"tormentor","level":3,"wpm":18,"hp":250,"name":"Admin Test Demon"}`))
 	actReq.Header.Set("Content-Type", "application/json")
-	actReq.Header.Set("Authorization", "Bearer "+loginData.Token)
+	actReq.Header.Set("Authorization", "Bearer "+bearerToken)
 	actResp, err := http.DefaultClient.Do(actReq)
 	if err != nil {
 		t.Fatal(err)
@@ -2797,7 +2803,7 @@ func TestAdminConsoleSecurityAndLiveOperations(t *testing.T) {
 
 	slayReq2, _ := http.NewRequest(http.MethodPost, server.URL+"/api/admin/action", strings.NewReader(fmt.Sprintf(`{"action":"slay_demon","demon_id":%q}`, actData.WildDemon.ID)))
 	slayReq2.Header.Set("Content-Type", "application/json")
-	slayReq2.Header.Set("Authorization", "Bearer "+loginData.Token)
+	slayReq2.Header.Set("Authorization", "Bearer "+bearerToken)
 	slayResp, err := http.DefaultClient.Do(slayReq2)
 	if err != nil {
 		t.Fatal(err)
@@ -2837,7 +2843,7 @@ func TestAdminConsoleSecurityAndLiveOperations(t *testing.T) {
 	}`
 	upsertReq, _ := http.NewRequest(http.MethodPost, server.URL+"/api/admin/action", strings.NewReader(upsertPayload))
 	upsertReq.Header.Set("Content-Type", "application/json")
-	upsertReq.Header.Set("Authorization", "Bearer "+loginData.Token)
+	upsertReq.Header.Set("Authorization", "Bearer "+bearerToken)
 	upsertResp, err := http.DefaultClient.Do(upsertReq)
 	if err != nil {
 		t.Fatal(err)
@@ -2860,7 +2866,7 @@ func TestAdminConsoleSecurityAndLiveOperations(t *testing.T) {
 	// Spawn a wild demon of the new custom type using its default parameters
 	spawnCustomReq, _ := http.NewRequest(http.MethodPost, server.URL+"/api/admin/action", strings.NewReader(`{"action":"spawn_demon","book_name":"Genesis","chapter":1,"verse":4,"rank":"archwraith","level":2}`))
 	spawnCustomReq.Header.Set("Content-Type", "application/json")
-	spawnCustomReq.Header.Set("Authorization", "Bearer "+loginData.Token)
+	spawnCustomReq.Header.Set("Authorization", "Bearer "+bearerToken)
 	spawnCustomResp, err := http.DefaultClient.Do(spawnCustomReq)
 	if err != nil {
 		t.Fatal(err)
@@ -2882,7 +2888,7 @@ func TestAdminConsoleSecurityAndLiveOperations(t *testing.T) {
 	// Delete the custom demon type and reset demon types
 	delReq, _ := http.NewRequest(http.MethodPost, server.URL+"/api/admin/action", strings.NewReader(`{"action":"delete_demon_type","rank":"archwraith"}`))
 	delReq.Header.Set("Content-Type", "application/json")
-	delReq.Header.Set("Authorization", "Bearer "+loginData.Token)
+	delReq.Header.Set("Authorization", "Bearer "+bearerToken)
 	delResp, err := http.DefaultClient.Do(delReq)
 	if err != nil {
 		t.Fatal(err)
@@ -3594,5 +3600,333 @@ func TestBugFixesAndSecurityHardening(t *testing.T) {
 	}
 	if !hasFavBadge {
 		t.Errorf("Expected guest badges (fav_collector) to merge into new account %s", mergedUID)
+	}
+}
+
+func TestBatch1And2SecurityAndAuthRegressions(t *testing.T) {
+	if err := loadTranslationsAndGuides(); err != nil {
+		t.Fatal(err)
+	}
+	tmpDir := t.TempDir()
+	ls, err := newLocalStore(filepath.Join(tmpDir, "data.json"))
+	if err != nil {
+		t.Fatalf("newLocalStore: %v", err)
+	}
+	prevStore := store
+	prevHub := globalHub
+	prevAM := getGlobalAngelManager()
+	prevDM := getGlobalDemonManager()
+	prevAdmin := getGlobalAdmin()
+	defer func() {
+		store = prevStore
+		globalHub = prevHub
+		setGlobalAngelManager(prevAM)
+		setGlobalDemonManager(prevDM)
+		setGlobalAdmin(prevAdmin)
+	}()
+
+	store = ls
+	globalHub = newHub()
+	go globalHub.run()
+	setGlobalAngelManager(nil)
+	setGlobalDemonManager(nil)
+	setGlobalAdmin(nil)
+
+	// 1. publicFS must refuse admin.html
+	if _, err := (publicFS{appFS}).Open("admin.html"); err == nil {
+		t.Errorf("Expected publicFS to block admin.html")
+	}
+
+	// 2. getClientIP must pick rightmost valid XFF hop instead of spoofable leftmost hop
+	req := httptest.NewRequest(http.MethodPost, "/api/admin/login", nil)
+	req.RemoteAddr = "127.0.0.1:54321"
+	req.Header.Set("X-Forwarded-For", "1.2.3.4, 198.51.100.77")
+	if got := getClientIP(req); got != "198.51.100.77" {
+		t.Errorf("Expected rightmost XFF IP 198.51.100.77, got %q", got)
+	}
+
+	// 3. getDailyChallengeVerse must reject malformed dates
+	if _, err := getDailyChallengeVerse("not-a-date", "kjv"); err == nil {
+		t.Errorf("Expected getDailyChallengeVerse to reject invalid dateStr")
+	}
+
+	// 4. End-to-end WS auth_register -> auth_login (proves no double bcrypt hashing!)
+	server := httptest.NewServer(http.HandlerFunc(handleWebSocket))
+	defer server.Close()
+
+	dial := func(q string) *websocket.Conn {
+		t.Helper()
+		c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+q, nil)
+		if err != nil {
+			t.Fatalf("dial %s: %v", q, err)
+		}
+		return c
+	}
+	readType := func(c *websocket.Conn, want string) Message {
+		t.Helper()
+		_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+		for {
+			var m Message
+			if err := c.ReadJSON(&m); err != nil {
+				t.Fatalf("waiting for %s: %v", want, err)
+			}
+			if m.Type == want {
+				return m
+			}
+		}
+	}
+
+	// Register via WS
+	c1 := dial("?uid=guest_reg_test&trans=kjv")
+	defer c1.Close()
+	tMsg := readType(c1, "translations")
+	if tMsg.AuthToken == "" {
+		t.Fatalf("Expected signed guest auth_token in initial translations message")
+	}
+	if err := c1.WriteJSON(Message{
+		Type:     "auth_register",
+		Username: "saint_paul",
+		Email:    "paul@example.com",
+		Password: "StrongPassword123!",
+		Content:  "Paul",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	regResp := readType(c1, "auth_success")
+	if regResp.Account == nil || regResp.Account.Username != "saint_paul" {
+		t.Fatalf("Unexpected auth_register response: %+v", regResp)
+	}
+
+	// Login via a second WS connection using the same plaintext password
+	c2 := dial("?uid=guest_login_test&trans=kjv")
+	defer c2.Close()
+	_ = readType(c2, "translations")
+	if err := c2.WriteJSON(Message{
+		Type:     "auth_login",
+		Username: "saint_paul",
+		Password: "StrongPassword123!",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	loginResp := readType(c2, "auth_success")
+	if loginResp.Account == nil || loginResp.Account.UID != regResp.Account.UID {
+		t.Fatalf("Expected WS auth_login to succeed for newly registered account, got %+v", loginResp)
+	}
+
+	// 5. Guest UID hijacking blocked: connecting to an existing guest UID without token gets a fresh guest UID
+	cVictim := dial("?uid=victim_guest_42&trans=kjv")
+	_ = readType(cVictim, "translations")
+	cVictim.Close()
+
+	cHijack := dial("?uid=victim_guest_42&trans=kjv")
+	defer cHijack.Close()
+	hijackMsg := readType(cHijack, "translations")
+	if hijackMsg.Content == "victim_guest_42" {
+		t.Errorf("Expected unauthenticated reconnect to existing guest UID to be rejected, but got victim_guest_42")
+	}
+
+	// 6. Offline claim_progress without token must NOT steal victim_guest_42's progress
+	ctx := context.Background()
+	_, _ = ls.ReconcileSyncedVerses(ctx, "victim_guest_42", 42)
+	sancV, _ := ls.GetCustomizations(ctx, "victim_guest_42")
+	sancV.SummonTokens = 5
+	_ = ls.SaveCustomizations(ctx, "victim_guest_42", *sancV)
+
+	if err := c2.WriteJSON(Message{Type: "claim_progress", AnonUID: "victim_guest_42"}); err != nil {
+		t.Fatal(err)
+	}
+	// Send a follow-up ping message (get_streak) to synchronize before checking
+	_ = c2.WriteJSON(Message{Type: "get_streak"})
+	stAfter := readType(c2, "streakUpdate")
+	if stAfter.Streak != nil && stAfter.Streak.TotalVersesTyped >= 42 {
+		t.Errorf("Expected unauthorized offline claim_progress to be rejected, got TotalVersesTyped=%d", stAfter.Streak.TotalVersesTyped)
+	}
+
+	// 7. MergeUserProgress must be idempotent (cannot double-count tokens/verses on repeated merges)
+	if err := ls.MergeUserProgress(ctx, regResp.Account.UID, "victim_guest_42"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ls.MergeUserProgress(ctx, regResp.Account.UID, "victim_guest_42"); err != nil {
+		t.Fatal(err)
+	}
+	stMerged, _ := ls.GetStreak(ctx, regResp.Account.UID)
+	sancMerged, _ := ls.GetCustomizations(ctx, regResp.Account.UID)
+	if stMerged.TotalVersesTyped != 42 {
+		t.Errorf("Expected idempotent merge TotalVersesTyped=42, got %d", stMerged.TotalVersesTyped)
+	}
+	if sancMerged.SummonTokens != 5 {
+		t.Errorf("Expected idempotent merge SummonTokens=5, got %d", sancMerged.SummonTokens)
+	}
+
+	// 8. BookProgressSync must be bounded (cannot jump 31,102 verses or freeze the server)
+	cSync := dial("?uid=sync_dos_tester&trans=kjv")
+	defer cSync.Close()
+	_ = readType(cSync, "translations")
+	start := time.Now()
+	if err := cSync.WriteJSON(Message{
+		Type:    "select_book",
+		Content: "Psalms",
+		BookProgressSync: map[string]BookProgress{
+			"Psalms":  {CurrentVerse: 2461, TotalVerses: 2461, IntroCompleted: true},
+			"Genesis": {CurrentVerse: 1533, TotalVerses: 1533, IntroCompleted: true},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = readType(cSync, "verse")
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("BookProgressSync took too long (%v)", elapsed)
+	}
+	stSync, _ := ls.GetStreak(ctx, "sync_dos_tester")
+	if stSync.TotalVersesTyped > 250 {
+		t.Errorf("Expected BookProgressSync delta cap <= 250, got %d", stSync.TotalVersesTyped)
+	}
+}
+
+func TestBatch3And4LogicAndAntiCheatRegressions(t *testing.T) {
+	if err := loadTranslationsAndGuides(); err != nil {
+		t.Fatal(err)
+	}
+	tmpDir := t.TempDir()
+	ls, err := newLocalStore(filepath.Join(tmpDir, "data.json"))
+	if err != nil {
+		t.Fatalf("newLocalStore: %v", err)
+	}
+	ctx := context.Background()
+
+	// 1. ESV must NOT receive Spanish book guides!
+	if isSpanishTranslation("esv") {
+		t.Errorf("Expected isSpanishTranslation(\"esv\") to be false")
+	}
+	if !isSpanishTranslation("rvr1909") {
+		t.Errorf("Expected isSpanishTranslation(\"rvr1909\") to be true")
+	}
+
+	// 2. Day-1 streak must immediately become 1 on first verse completion (even if GetStreak was called first)
+	if _, err := ls.GetStreak(ctx, "day1_user"); err != nil {
+		t.Fatal(err)
+	}
+	st, err := ls.RecordVerseCompleted(ctx, "day1_user", 100, 12.0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.CurrentStreak != 1 || st.LongestStreak != 1 {
+		t.Errorf("Expected Day-1 streak=1/longest=1 after first verse, got current=%d longest=%d", st.CurrentStreak, st.LongestStreak)
+	}
+
+	// 3. verifySubmissionTiming must compute WPM from duration rather than blindly trusting spoofed clientWPM
+	text := "In the beginning God created the heaven and the earth."
+	_, wpm, _ := verifySubmissionTiming(time.Now().Add(-30*time.Second), 30.0, text, 250)
+	if wpm > 40 {
+		t.Errorf("Expected server-computed WPM around ~22 for 30s duration, got spoofed %d", wpm)
+	}
+
+	// 4. Michael WPM clamp (no 15,660 WPM bug when level > 4)
+	if mWPM := GetAngelWPM("michael", 5); mWPM != 200 {
+		t.Errorf("Expected GetAngelWPM(\"michael\", 5) = 200, got %d", mWPM)
+	}
+
+	// 5. WildDemon damage guard (negative damage rejected, huge damage capped, no overflow healing)
+	h := newHub()
+	go h.run()
+	defer h.Stop()
+	dm := newDemonManager(ls, h)
+	defer dm.Stop()
+	dm.mu.Lock()
+	d := &WildDemon{
+		ID:           nextWildDemonID("wild-test"),
+		Rank:         "imp",
+		Level:        1,
+		MaxLevel:     5,
+		Name:         "Test Imp",
+		Title:        "Whisperer",
+		Translation:  "kjv",
+		BookName:     "Genesis",
+		Chapter:      1,
+		Verse:        1,
+		Text:         text,
+		WPM:          15,
+		BaseWPM:      15,
+		MaxHP:        500,
+		CurrentHP:    500,
+		DebuffStacks: 10,
+		SpawnedAt:    time.Now().UTC().Add(-2 * time.Hour),
+		LastEvolve:   time.Now().UTC().Add(-2 * time.Hour),
+	}
+	dm.wildDemons = append(dm.wildDemons, d)
+	dm.mu.Unlock()
+
+	if res, _ := dm.ApplyWildDemonDamage(d.ID, -100); res != nil {
+		t.Errorf("Expected negative damage to be rejected, got %+v", res)
+	}
+	if cur := dm.GetWildDemon(d.ID); cur == nil || cur.CurrentHP != 500 {
+		t.Errorf("Expected demon HP to remain 500 after negative damage, got %+v", cur)
+	}
+
+	// 6. EvolveLivingDemons must not stack titles across multiple levels
+	dm.EvolveLivingDemons()
+	dm.mu.Lock()
+	d.LastEvolve = time.Now().UTC().Add(-2 * time.Hour)
+	dm.mu.Unlock()
+	dm.EvolveLivingDemons()
+	if cur := dm.GetWildDemon(d.ID); cur != nil && strings.Contains(cur.Title, "Awakened") && strings.Contains(cur.Title, "Ancient") {
+		t.Errorf("Expected evolution title prefixes not to stack, got %q", cur.Title)
+	}
+
+	// 7. SetGuardianWPMLock must NOT mutate a non-guardian companion
+	am := newAngelManager(ls, h)
+	defer am.StopGlobalAngel()
+	am.SummonCompanionWithLevel("non_guard_user", "cherub", 1, "kjv", "Genesis", 1, 1, text)
+	if locked := am.SetGuardianWPMLock("non_guard_user", true, 90); locked != nil {
+		t.Errorf("Expected SetGuardianWPMLock to ignore non-guardian companion, got %+v", locked)
+	}
+	am.DismissCompanion("non_guard_user")
+}
+
+func TestBatch5FrontendAndPerfRegressions(t *testing.T) {
+	if err := loadTranslationsAndGuides(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. O(1) VerseIndex populated and getNextCanonicalVerse returns Genesis 1:2 after Genesis 1:1
+	kjv := translations["kjv"]
+	if kjv == nil || len(kjv.VerseIndex) != len(kjv.Verses) {
+		t.Fatalf("Expected kjv VerseIndex to cover all %d verses, got %d", len(kjv.Verses), len(kjv.VerseIndex))
+	}
+	nextV, ok := getNextCanonicalVerse("kjv", "Genesis", 1, 1)
+	if !ok || nextV.BookName != "Genesis" || nextV.Chapter != 1 || nextV.Verse != 2 {
+		t.Errorf("Expected Genesis 1:2 after Genesis 1:1, got %+v (ok=%v)", nextV, ok)
+	}
+
+	// 2. Static guard against re-introducing wrong modal class ("active" instead of "open") or showToast innerHTML XSS
+	idxBytes, err := appFS.ReadFile("index.html")
+	if err != nil {
+		t.Fatalf("Read index.html: %v", err)
+	}
+	idxStr := string(idxBytes)
+	for _, bad := range []string{
+		`angelModal.classList.contains("active")`,
+		`sanctuaryModal.classList.contains("active")`,
+		`demonTrackerModal.classList.contains("active")`,
+	} {
+		if strings.Contains(idxStr, bad) {
+			t.Errorf("Found broken modal class check %q in index.html (modals use 'open', not 'active')", bad)
+		}
+	}
+	if !strings.Contains(idxStr, `function updateStreakUI()`) {
+		t.Errorf("Expected updateStreakUI() to exist in index.html for sync_complete handler")
+	}
+
+	// 3. Static guard for admin.html demon type editor input IDs & min password length
+	admBytes, err := appFS.ReadFile("admin.html")
+	if err != nil {
+		t.Fatalf("Read admin.html: %v", err)
+	}
+	admStr := string(admBytes)
+	if strings.Contains(admStr, "function readDemonTypeCard(rank) {    function readDemonTypeCard(rank) {") {
+		t.Errorf("Duplicated readDemonTypeCard declaration in admin.html")
+	}
+	if !strings.Contains(admStr, "dt_${r}_level") || !strings.Contains(admStr, "dt_${r}_base_wpm") {
+		t.Errorf("Expected admin.html demon editor IDs to match readDemonTypeCard (dt_${r}_level, dt_${r}_base_wpm)")
 	}
 }

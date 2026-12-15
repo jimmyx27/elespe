@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -80,8 +81,9 @@ func SetDemonSyncBalance(cfg DemonSyncBalanceConfig) {
 func titleCaseASCII(s string) string {
 	words := strings.Fields(strings.ReplaceAll(s, "_", " "))
 	for i, w := range words {
-		if len(w) > 0 {
-			words[i] = strings.ToUpper(w[:1]) + strings.ToLower(w[1:])
+		runes := []rune(w)
+		if len(runes) > 0 {
+			words[i] = strings.ToUpper(string(runes[:1])) + strings.ToLower(string(runes[1:]))
 		}
 	}
 	return strings.Join(words, " ")
@@ -589,6 +591,9 @@ func sanitizeDemonType(d DemonInfo) DemonInfo {
 	if d.SpawnWeight < 0 {
 		d.SpawnWeight = 0
 	}
+	if d.SpawnWeight > 100 {
+		d.SpawnWeight = 100
+	}
 	if d.BlockDuration <= 0 {
 		d.BlockDuration = 2.8
 	}
@@ -773,7 +778,29 @@ type DemonManager struct {
 var (
 	globalDemonMu      sync.RWMutex
 	globalDemonManager *DemonManager
+	wildDemonIDSeq     atomic.Uint64
 )
+
+func nextWildDemonID(prefix string) string {
+	return fmt.Sprintf("%s-%d-%d", prefix, time.Now().UnixNano(), wildDemonIDSeq.Add(1))
+}
+
+func (m *DemonManager) recordSlainDemonLocked(d *WildDemon) {
+	if d == nil {
+		return
+	}
+	const maxSlainHistory = 500
+	if len(m.slainDemons) >= maxSlainHistory {
+		for oldID := range m.slainDemons {
+			delete(m.slainDemons, oldID)
+			delete(m.wildDemonBases, oldID)
+			if len(m.slainDemons) < maxSlainHistory-50 {
+				break
+			}
+		}
+	}
+	m.slainDemons[d.ID] = d
+}
 
 func getGlobalDemonManager() *DemonManager {
 	globalDemonMu.RLock()
@@ -1183,10 +1210,13 @@ func (m *DemonManager) runDemonCompanionLoop(uid string, bot *DemonBot) {
 			}
 
 			if m.hub != nil {
+				bot.mu.Lock()
+				infoCopy := bot.Info
+				bot.mu.Unlock()
 				m.hub.BroadcastDemonCursor(trans, book, ch, v, GhostCursor{
-					UID:         bot.Info.ID,
-					DisplayName: bot.Info.Icon + " " + bot.Info.Name,
-					AvatarColor: bot.Info.Color,
+					UID:         infoCopy.ID,
+					DisplayName: infoCopy.Icon + " " + infoCopy.Name,
+					AvatarColor: infoCopy.Color,
 					CharIndex:   i,
 					WPM:         wpm,
 					IsDemon:     true,
@@ -1213,10 +1243,13 @@ func (m *DemonManager) runDemonCompanionLoop(uid string, bot *DemonBot) {
 
 		// When demon completes the passage before the user:
 		if m.hub != nil {
+			bot.mu.Lock()
+			infoCopy := bot.Info
+			bot.mu.Unlock()
 			m.hub.SendToUID(uid, Message{
 				Type:    "demon_complete",
-				Content: fmt.Sprintf("%s %s (Lv. %d) outpaced you! Cleanse the holy scripture to banish the adversary!", bot.Info.Icon, bot.Info.Name, lvl),
-				Demon:   &bot.Info,
+				Content: fmt.Sprintf("%s %s (Lv. %d) outpaced you! Cleanse the holy scripture to banish the adversary!", infoCopy.Icon, infoCopy.Name, lvl),
+				Demon:   &infoCopy,
 			})
 		}
 
@@ -1438,6 +1471,11 @@ func initWildDemons() []*WildDemon {
 }
 
 func (m *DemonManager) runWildDemonLoop(d *WildDemon) {
+	m.mu.Lock()
+	d.loopGen++
+	myGen := d.loopGen
+	m.mu.Unlock()
+
 	for {
 		select {
 		case <-m.stopSpawnChan:
@@ -1446,6 +1484,10 @@ func (m *DemonManager) runWildDemonLoop(d *WildDemon) {
 		}
 
 		m.mu.RLock()
+		if d.loopGen != myGen {
+			m.mu.RUnlock()
+			return
+		}
 		wpm := d.WPM
 		if wpm < 10 {
 			wpm = 10
@@ -1502,7 +1544,7 @@ func (m *DemonManager) runWildDemonLoop(d *WildDemon) {
 			}
 
 			m.mu.Lock()
-			if d.CurrentHP <= 0 {
+			if d.CurrentHP <= 0 || d.loopGen != myGen {
 				m.mu.Unlock()
 				return
 			}
@@ -1620,6 +1662,9 @@ func (m *DemonManager) runWildDemonLoop(d *WildDemon) {
 				})
 			}
 
+			if curWpm <= 0 {
+				curWpm = 10
+			}
 			stepDelay := time.Duration(float64(time.Minute) / float64(curWpm*5))
 			if stepDelay < 50*time.Millisecond {
 				stepDelay = 50 * time.Millisecond
@@ -1814,7 +1859,7 @@ func (m *DemonManager) SlayWildDemonByMichael(trans, book string, chapter, verse
 			cp := *d
 			slain = &cp
 			m.wildDemons = append(m.wildDemons[:idx], m.wildDemons[idx+1:]...)
-			m.slainDemons[d.ID] = d
+			m.recordSlainDemonLocked(d)
 			break
 		}
 	}
@@ -1873,11 +1918,21 @@ func (m *DemonManager) ApplyWildDemonDamage(demonID string, damage int) (*WildDe
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if damage <= 0 {
+		return nil, false
+	}
+	if damage > 100000 {
+		damage = 100000
+	}
 	for idx, d := range m.wildDemons {
 		if d.ID == demonID {
 			if d.CurrentHP > 0 {
-				if d.DebuffStacks > 0 && damage > 0 {
-					bonus := (damage * 25 * d.DebuffStacks) / 100
+				if d.DebuffStacks > 0 {
+					stacks := d.DebuffStacks
+					if stacks > 10 {
+						stacks = 10
+					}
+					bonus := (damage * 25 * stacks) / 100
 					if bonus < 1 {
 						bonus = 1
 					}
@@ -1889,7 +1944,7 @@ func (m *DemonManager) ApplyWildDemonDamage(demonID string, damage int) (*WildDe
 					res := *d
 					// The demon lived until defeated! Slay and remove from active wild demons
 					m.wildDemons = append(m.wildDemons[:idx], m.wildDemons[idx+1:]...)
-					m.slainDemons[d.ID] = d
+					m.recordSlainDemonLocked(d)
 					return &res, true
 				}
 			}
@@ -1914,7 +1969,9 @@ func (m *DemonManager) DebuffWildDemonByRighteousness(demonID string, rebukeDama
 	for idx, d := range m.wildDemons {
 		if d.ID == demonID && d.CurrentHP > 0 {
 			d.Debuffed = true
-			d.DebuffStacks++
+			if d.DebuffStacks < 10 {
+				d.DebuffStacks++
+			}
 			d.WPM = int(float64(d.WPM) * 0.80)
 			if d.WPM < minWpm {
 				d.WPM = minWpm
@@ -1928,12 +1985,15 @@ func (m *DemonManager) DebuffWildDemonByRighteousness(demonID string, rebukeDama
 				d.BaseWPM = newBase
 			}
 			if rebukeDamage > 0 {
+				if rebukeDamage > 100000 {
+					rebukeDamage = 100000
+				}
 				d.CurrentHP -= rebukeDamage
 				if d.CurrentHP <= 0 {
 					d.CurrentHP = 0
 					res := *d
 					m.wildDemons = append(m.wildDemons[:idx], m.wildDemons[idx+1:]...)
-					m.slainDemons[d.ID] = d
+					m.recordSlainDemonLocked(d)
 					return &res, true
 				}
 			}
@@ -2121,6 +2181,13 @@ func shiftWildDemonLocation(d *WildDemon) {
 
 	locs, ok := roamMap[d.ID]
 	if !ok || len(locs) == 0 {
+		// Fallback for periodic, ambush, and admin-spawned demons: advance to the next canonical verse
+		if nextV, hasNext := getNextCanonicalVerse(d.Translation, d.BookName, d.Chapter, d.Verse); hasNext {
+			d.BookName = nextV.BookName
+			d.Chapter = nextV.Chapter
+			d.Verse = nextV.Verse
+			d.Text = cleanVerseText(nextV.Text)
+		}
 		return
 	}
 	next := locs[rand.Intn(len(locs))]
@@ -2354,7 +2421,11 @@ func (m *DemonManager) EvolveLivingDemons() []WildDemon {
 				m.wildDemonBases[d.ID] = base + 1
 				d.BaseWPM = base + 1
 			}
-			// Update title to reflect ancient growing power
+			// Strip any prior evolution prefix before applying the new tier prefix so titles never stack
+			baseTitle := d.Title
+			for _, p := range []string{"Dread ", "Festering ", "Ancient ", "Awakened "} {
+				baseTitle = strings.TrimPrefix(baseTitle, p)
+			}
 			prefix := ""
 			switch d.Level {
 			case 2:
@@ -2366,9 +2437,7 @@ func (m *DemonManager) EvolveLivingDemons() []WildDemon {
 			case 5:
 				prefix = "Dread "
 			}
-			if !strings.HasPrefix(d.Title, prefix) {
-				d.Title = prefix + d.Title
-			}
+			d.Title = prefix + baseTitle
 			evolved = append(evolved, *d)
 		}
 	}
@@ -2605,7 +2674,7 @@ func (m *DemonManager) SpawnPeriodicWildDemon() *WildDemon {
 	}
 	hp := baseHP + level*hpPerLvl
 
-	id := fmt.Sprintf("wild-interval-%d", time.Now().UnixNano()%1000000)
+	id := nextWildDemonID("wild-interval")
 
 	demon := &WildDemon{
 		ID:          id,
@@ -2838,7 +2907,7 @@ func (m *DemonManager) createDemonForProgress(trans string, v Verse, progressRat
 	hp := baseHP + level*hpPerLvl
 
 	name := fmt.Sprintf("%s of %s", chosen.Name, v.BookName)
-	id := fmt.Sprintf("wild-ambush-%d", time.Now().UnixNano()%1000000)
+	id := nextWildDemonID("wild-ambush")
 
 	now := time.Now().UTC()
 	d := &WildDemon{

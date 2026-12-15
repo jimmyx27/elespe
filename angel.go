@@ -102,7 +102,7 @@ func GetAngelWPM(rank string, level int) int {
 	case "michael":
 		// Michael: Lv.1 140 WPM, Lv.2 160 WPM, Lv.3 180 WPM, Lv.4 200 WPM
 		if level > 4 {
-			level = 777
+			level = 4
 		}
 		return 140 + (level-1)*20
 	default:
@@ -239,7 +239,22 @@ type AngelManager struct {
 	cancelGlobal   chan struct{}
 }
 
-var globalAngelManager *AngelManager
+var (
+	globalAngelManager   *AngelManager
+	globalAngelManagerMu sync.RWMutex
+)
+
+func getGlobalAngelManager() *AngelManager {
+	globalAngelManagerMu.RLock()
+	defer globalAngelManagerMu.RUnlock()
+	return globalAngelManager
+}
+
+func setGlobalAngelManager(am *AngelManager) {
+	globalAngelManagerMu.Lock()
+	globalAngelManager = am
+	globalAngelManagerMu.Unlock()
+}
 
 func newAngelManager(s Store, h *Hub) *AngelManager {
 	m := &AngelManager{
@@ -265,9 +280,28 @@ func (m *AngelManager) RecordMichaelTrail(trans, book string, chapter, verse int
 	}
 	now := time.Now().UTC()
 	m.mu.Lock()
+	if len(m.michaelTrail) > 512 {
+		cutoff := now.Add(-30 * time.Minute)
+		for k, ts := range m.michaelTrail {
+			if ts.Before(cutoff) {
+				delete(m.michaelTrail, k)
+			}
+		}
+	}
 	m.michaelTrail[verseTrailKey(trans, book, chapter, verse)] = now
 	m.michaelTrail[verseTrailKey("", book, chapter, verse)] = now
 	m.mu.Unlock()
+}
+
+// HasGuardian returns true if uid currently has an active guardian angel bot.
+func (m *AngelManager) HasGuardian(uid string) bool {
+	if m == nil || uid == "" {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	g, ok := m.guardians[uid]
+	return ok && g != nil
 }
 
 // IsVerseOnMichaelTrail returns true if Big Mike is currently on this verse or inscribed it within the last 30 minutes.
@@ -667,7 +701,10 @@ func (m *AngelManager) runGlobalLoop(bot *AngelBot) {
 		}
 
 		// Normal angels only move when users have the site open, but Michael forever cruises 24/7!
-		if bot.Info.Rank != "michael" && m.hub != nil && m.hub.ClientCount() == 0 {
+		bot.mu.Lock()
+		rankCheck := bot.Info.Rank
+		bot.mu.Unlock()
+		if rankCheck != "michael" && m.hub != nil && m.hub.ClientCount() == 0 {
 			select {
 			case <-bot.StopChan:
 				return
@@ -722,7 +759,10 @@ func (m *AngelManager) runGlobalLoop(bot *AngelBot) {
 		} else {
 			// Calculate typing cadence:
 			// Standard: 5 chars per word -> delay per char = 60s / (WPM * 5)
-			charDelay := time.Duration(float64(time.Minute) / float64(wpm*5))
+			if wpm <= 0 {
+			wpm = 20
+		}
+		charDelay := time.Duration(float64(time.Minute) / float64(wpm*5))
 			if charDelay < 25*time.Millisecond {
 				charDelay = 25 * time.Millisecond
 			}
@@ -742,6 +782,7 @@ func (m *AngelManager) runGlobalLoop(bot *AngelBot) {
 					case <-bot.StopChan:
 						return
 					case <-time.After(1 * time.Second):
+						i--
 						continue
 					}
 				}
@@ -778,15 +819,18 @@ func (m *AngelManager) runGlobalLoop(bot *AngelBot) {
 
 				// Broadcast ghost cursor to anyone on this verse
 				if m.hub != nil && hasViewers {
+					bot.mu.Lock()
+					infoCopy := bot.Info
+					bot.mu.Unlock()
 					m.hub.BroadcastAngelCursor(curTrans, curBook, curCh, curV, GhostCursor{
-						UID:             bot.Info.ID,
-						DisplayName:     bot.Info.Icon + " " + bot.Info.Name,
-						AvatarColor:     bot.Info.Color,
+						UID:             infoCopy.ID,
+						DisplayName:     infoCopy.Icon + " " + infoCopy.Name,
+						AvatarColor:     infoCopy.Color,
 						CharIndex:       i,
 						WPM:             wpm,
 						IsAngel:         true,
-						AngelRank:       bot.Info.Rank,
-						AngelLevel:      bot.Info.Level,
+						AngelRank:       infoCopy.Rank,
+						AngelLevel:      infoCopy.Level,
 						TrailUpTo:       i,
 						IsGloriousTrail: isMichael,
 					})
@@ -822,7 +866,10 @@ func (m *AngelManager) runGlobalLoop(bot *AngelBot) {
 
 		// Record global completion count
 		if m.store != nil {
-			_, _, _ = m.store.RecordVerseCompletion(context.Background(), bot.Info.ID, curTrans, curBook, curCh, curV)
+			bot.mu.Lock()
+			botID := bot.Info.ID
+			bot.mu.Unlock()
+			_, _, _ = m.store.RecordVerseCompletion(context.Background(), botID, curTrans, curBook, curCh, curV)
 		}
 
 		// Slay any wild demons that may have spawned or remained on this verse
@@ -983,6 +1030,29 @@ func (m *AngelManager) EnsurePlayerGuardian(uid, displayName, avatarColor, trans
 		existing.mu.Unlock()
 	}
 
+	// Cap concurrent background offline guardian goroutines to prevent unbounded goroutine exhaustion
+	const maxActiveGuardians = 128
+	if len(m.guardians) >= maxActiveGuardians {
+		for oldUID, oldBot := range m.guardians {
+			if oldUID == uid || (m.hub != nil && m.hub.IsUserConnected(oldUID)) {
+				continue
+			}
+			oldBot.mu.Lock()
+			if oldBot.IsRunning {
+				oldBot.IsRunning = false
+				close(oldBot.StopChan)
+			}
+			oldBot.mu.Unlock()
+			delete(m.guardians, oldUID)
+			if m.companions[oldUID] == oldBot {
+				delete(m.companions, oldUID)
+			}
+			if len(m.guardians) < maxActiveGuardians {
+				break
+			}
+		}
+	}
+
 	bot := &AngelBot{
 		Info:        template,
 		BaseWPM:     template.WPM,
@@ -1036,7 +1106,11 @@ func (m *AngelManager) SummonCompanionWithLevel(uid, rank string, level int, tra
 	m.DismissCompanion(uid)
 
 	if rank == "michael" {
-		m.SummonGlobalMichaelToVerse(trans, book, chapter, verse, text)
+		// Relocate the single Global Big Mike rather than spawning a duplicate "angel-michael" bot
+		mInfo := m.SummonGlobalMichaelToVerse(trans, book, chapter, verse, text)
+		if mInfo != nil {
+			return mInfo
+		}
 	}
 
 	template, ok := angelTemplates[rank]
@@ -1079,7 +1153,9 @@ func (m *AngelManager) UpdateCompanionWPM(uid string) {
 	m.mu.RLock()
 	bot, ok := m.guardians[uid]
 	if !ok || bot == nil {
-		bot = m.companions[uid]
+		if comp := m.companions[uid]; comp != nil && comp.Info.IsGuardian {
+			bot = comp
+		}
 	}
 	m.mu.RUnlock()
 	if bot == nil || !bot.Info.IsGuardian {
@@ -1120,7 +1196,9 @@ func (m *AngelManager) AdjustGuardianPaceForPlayer(uid, trans, book string, chap
 	m.mu.RLock()
 	bot, ok := m.guardians[uid]
 	if !ok || bot == nil {
-		bot = m.companions[uid]
+		if comp := m.companions[uid]; comp != nil && comp.Info.IsGuardian {
+			bot = comp
+		}
 	}
 	m.mu.RUnlock()
 	if bot == nil || !bot.Info.IsGuardian {
@@ -1213,7 +1291,9 @@ func (m *AngelManager) SetGuardianWPMLock(uid string, locked bool, targetWPM int
 	m.mu.RLock()
 	bot, ok := m.guardians[uid]
 	if !ok || bot == nil {
-		bot = m.companions[uid]
+		if comp := m.companions[uid]; comp != nil && comp.Info.IsGuardian {
+			bot = comp
+		}
 	}
 	m.mu.RUnlock()
 	if bot == nil {
@@ -1450,6 +1530,9 @@ func (m *AngelManager) runCompanionLoop(uid string, bot *AngelBot) {
 			m.RecordMichaelTrail(trans, book, ch, v)
 		}
 
+		if wpm <= 0 {
+			wpm = 20
+		}
 		charDelay := time.Duration(float64(time.Minute) / float64(wpm*5))
 		if charDelay < 25*time.Millisecond {
 			charDelay = 25 * time.Millisecond
@@ -1473,6 +1556,7 @@ func (m *AngelManager) runCompanionLoop(uid string, bot *AngelBot) {
 				case <-bot.StopChan:
 					return
 				case <-time.After(500 * time.Millisecond):
+					i--
 					continue
 				}
 			}

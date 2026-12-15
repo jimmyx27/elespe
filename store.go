@@ -12,6 +12,7 @@ import (
 	"errors"
 	"log"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -109,16 +110,27 @@ type TranslationData struct {
 	Meta           TranslationMeta
 	Verses         []Verse
 	VersesByBook   map[string][]Verse
+	VerseIndex     map[string]int // key: "Book|Chapter|Verse" -> index in Verses (O(1) lookup)
 	CanonicalBooks []string
 }
 
-// getNextCanonicalVerse returns the next canonical verse across all 31,102 verses in Scripture
+func verseLookupKey(book string, chapter, verse int) string {
+	return book + "|" + strconv.Itoa(chapter) + "|" + strconv.Itoa(verse)
+}
+
+// getNextCanonicalVerse returns the next canonical verse across all 31,102 verses in Scripture in O(1)
 func getNextCanonicalVerse(trans, book string, chapter, verse int) (Verse, bool) {
 	td, ok := translations[trans]
 	if !ok || len(td.Verses) == 0 {
 		td, ok = translations["kjv"]
 		if !ok || len(td.Verses) == 0 {
 			return Verse{}, false
+		}
+	}
+	if td.VerseIndex != nil {
+		if idx, found := td.VerseIndex[verseLookupKey(book, chapter, verse)]; found {
+			nextIdx := (idx + 1) % len(td.Verses)
+			return td.Verses[nextIdx], true
 		}
 	}
 	for i, v := range td.Verses {
@@ -443,6 +455,7 @@ type WildDemon struct {
 	LastEvolve    time.Time `json:"last_evolve,omitempty"`
 	AgeMinutes    int       `json:"age_minutes,omitempty"`
 	verseEpoch    int
+	loopGen       int64
 	prevBook      string
 	prevChapter   int
 	prevVerse     int
@@ -692,6 +705,8 @@ type Store interface {
 	// Streaks
 	GetStreak(ctx context.Context, uid string) (*UserStreak, error)
 	RecordVerseCompleted(ctx context.Context, uid string, chars int, seconds float64) (*UserStreak, error)
+	ReconcileSyncedVerses(ctx context.Context, uid string, targetTotalVerses int) (*UserStreak, error)
+	UserExists(ctx context.Context, uid string) bool
 
 	// Badges
 	GetBadges(ctx context.Context, uid string) ([]Badge, error)
@@ -765,8 +780,8 @@ func hashPassword(password string) (string, error) {
 	if len(password) < 8 {
 		return "", errors.New("password must be at least 8 characters")
 	}
-	if len(password) > 256 {
-		return "", errors.New("password too long")
+	if len(password) > 72 {
+		return "", errors.New("password must be 72 bytes or fewer")
 	}
 	b, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
@@ -805,6 +820,9 @@ func needsPasswordUpgrade(storedHash string) bool {
 
 var authSecretKey = func() []byte {
 	if s := strings.TrimSpace(os.Getenv("AUTH_SECRET")); s != "" {
+		if len(s) < 32 {
+			log.Printf("WARNING: AUTH_SECRET is shorter than 32 bytes (%d); use a >=32-byte random secret in production", len(s))
+		}
 		return []byte(s)
 	}
 	keyPath := ".elespe/auth_secret.key"
@@ -819,9 +837,75 @@ var authSecretKey = func() []byte {
 		log.Printf("Generated AUTH_SECRET at %s; set AUTH_SECRET env var in production for stable deploys", keyPath)
 		return []byte(secret)
 	}
-	log.Printf("WARNING: using ephemeral AUTH_SECRET; set AUTH_SECRET env var")
-	return []byte(hex.EncodeToString([]byte("elespe-ephemeral-fallback")))
+	panic("fatal: crypto/rand unavailable while initializing AUTH_SECRET")
 }()
+
+func sanitizeDisplayName(name string) string {
+	name = strings.TrimSpace(name)
+	var b strings.Builder
+	for _, r := range name {
+		if r < 32 || r == 127 {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	cleaned := strings.TrimSpace(b.String())
+	runes := []rune(cleaned)
+	if len(runes) > 40 {
+		cleaned = string(runes[:40])
+	}
+	return cleaned
+}
+
+func isValidClientUID(uid string) bool {
+	if len(uid) < 1 || len(uid) > 80 {
+		return false
+	}
+	lower := strings.ToLower(uid)
+	if strings.HasPrefix(lower, "angel-") || strings.HasPrefix(lower, "demon-") || strings.HasPrefix(lower, "wild-") {
+		return false
+	}
+	for _, r := range uid {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes])
+}
+
+func cloneSanctuarySettings(src SanctuarySettings) SanctuarySettings {
+	cp := src
+	if src.PreferredAngelLevels != nil {
+		cp.PreferredAngelLevels = make(map[string]int, len(src.PreferredAngelLevels))
+		for k, v := range src.PreferredAngelLevels {
+			cp.PreferredAngelLevels[k] = v
+		}
+	}
+	if src.PreferredDemonLevels != nil {
+		cp.PreferredDemonLevels = make(map[string]int, len(src.PreferredDemonLevels))
+		for k, v := range src.PreferredDemonLevels {
+			cp.PreferredDemonLevels[k] = v
+		}
+	}
+	return cp
+}
+
+func cloneBossRaid(src BossRaid) BossRaid {
+	cp := src
+	if src.Conquerors != nil {
+		cp.Conquerors = make([]BossConqueror, len(src.Conquerors))
+		copy(cp.Conquerors, src.Conquerors)
+	}
+	return cp
+}
 
 type authTokenClaims struct {
 	UID   string `json:"uid"`

@@ -1,8 +1,7 @@
 // elespe Service Worker - Offline Cache & App Shell
-const CACHE_NAME = "elespe-v1";
+const CACHE_NAME = "elespe-v2";
 const ASSETS_TO_CACHE = [
   "/",
-  "/index.html",
   "/logo.svg",
   "/manifest.json"
 ];
@@ -32,11 +31,12 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
 
-  // Do not intercept WebSocket, non-GET, API, or admin console requests
+  // Only intercept same-origin HTTP(S) GET requests; never intercept WS, API, admin, health, or sw.js
   if (
     event.request.method !== "GET" ||
-    url.protocol === "ws:" ||
-    url.protocol === "wss:" ||
+    url.origin !== self.location.origin ||
+    (url.protocol !== "http:" && url.protocol !== "https:") ||
+    url.pathname === "/sw.js" ||
     url.pathname.startsWith("/api/") ||
     url.pathname.startsWith("/admin") ||
     url.pathname === "/health"
@@ -48,11 +48,13 @@ self.addEventListener("fetch", (event) => {
   event.respondWith(
     fetch(event.request)
       .then((networkResponse) => {
-        if (networkResponse && networkResponse.status === 200) {
+        if (networkResponse && networkResponse.status === 200 && networkResponse.type === "basic") {
           const responseToCache = networkResponse.clone();
-          caches.open(CACHE_NAME).then((cache) => {
-            cache.put(event.request, responseToCache);
-          });
+          event.waitUntil(
+            caches.open(CACHE_NAME)
+              .then((cache) => cache.put(event.request, responseToCache))
+              .catch(() => {})
+          );
         }
         return networkResponse;
       })
@@ -62,7 +64,7 @@ self.addEventListener("fetch", (event) => {
             return cachedResponse;
           }
           if (event.request.mode === "navigate") {
-            return caches.match("/");
+            return caches.match("/").then((rootResp) => rootResp || new Response("Offline", { status: 503, statusText: "Offline" }));
           }
           return new Response("Offline", { status: 503, statusText: "Offline" });
         });

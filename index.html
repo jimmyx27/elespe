@@ -3161,9 +3161,26 @@
           const queue = JSON.parse(localStorage.getItem("offline_queue") || "[]");
           if (queue.length > 0) {
             ws.send(JSON.stringify({ type: "sync_offline_progress", sync_items: queue }));
-            localStorage.removeItem("offline_queue");
           }
         } catch (_) {}
+      }
+
+      function safeWsSend(payload) {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify(payload));
+          return true;
+        }
+        return false;
+      }
+
+      function updateStreakUI() {
+        if (!userStreak) return;
+        if (typeof streakCountEl !== "undefined" && streakCountEl) {
+          streakCountEl.textContent = `${userStreak.current_streak || 0}d`;
+        }
+        if (typeof streakPill !== "undefined" && streakPill) {
+          streakPill.title = `Current Streak: ${userStreak.current_streak || 0} days | Longest: ${userStreak.longest_streak || 0} days | Total Verses: ${userStreak.total_verses_typed || 0}`;
+        }
       }
 
       // ---- State ----
@@ -3277,7 +3294,15 @@
       let userStreak = null;
 
       // Sanctuary Customizations & Unlocks State
-      let currentCustomizations = JSON.parse(localStorage.getItem("sanctuary_settings") || '{"text_color":"emerald","font_family":"sans","caret_aura":"default","audio_profile":"classic","celebrate_fx":"confetti"}');
+      let currentCustomizations = (() => {
+        const def = { text_color: "emerald", font_family: "sans", caret_aura: "default", audio_profile: "classic", celebrate_fx: "confetti" };
+        try {
+          const parsed = JSON.parse(localStorage.getItem("sanctuary_settings") || "null");
+          return parsed && typeof parsed === "object" ? Object.assign(def, parsed) : def;
+        } catch (_) {
+          return def;
+        }
+      })();
       let availableUnlocks = [];
 
       // Heavenly Angel Bots & Guardian Sync State
@@ -3370,6 +3395,14 @@
           .replace(/>/g, "&gt;")
           .replace(/"/g, "&quot;")
           .replace(/'/g, "&#039;");
+      }
+
+      function sanitizeColor(c, fallback = "#6366f1") {
+        if (typeof c !== "string") return fallback;
+        const v = c.trim();
+        if (/^#[0-9a-fA-F]{3,8}$/.test(v)) return v;
+        if (v === "var(--text)" || v === "var(--accent)") return v;
+        return fallback;
       }
 
       let reconnectDelay = 1000;
@@ -3957,8 +3990,13 @@
             enterZenTypingMode(true);
           }
           focusTyping();
-        } else if (e.key === "Escape" && (isZenModeActive || isZenModePinned)) {
-          exitZenTypingMode(true);
+        } else if (e.key === "Escape") {
+          const openModals = document.querySelectorAll(".modal-overlay.open");
+          if (openModals.length > 0) {
+            openModals.forEach((m) => closeModal(m));
+          } else if (isZenModeActive || isZenModePinned) {
+            exitZenTypingMode(true);
+          }
         }
       });
 
@@ -4668,7 +4706,7 @@
               <tr style="border-bottom: 1px solid var(--border); transition: background 0.15s ease;">
                 <td style="padding: 0.6rem 0.5rem; font-weight: 700; color: #f87171;">
                   <div style="display: flex; align-items: center; gap: 0.4rem;">
-                    <span style="font-size: 1.2rem; vertical-align: middle;">${d.icon || '😈'}</span>
+                    <span style="font-size: 1.2rem; vertical-align: middle;">${escapeHtml(d.icon || '😈')}</span>
                     <div>
                       <div style="color: #f87171; font-weight: 700; line-height: 1.2;">${escapeHtml(d.name)}</div>
                       <div style="font-size: 0.7rem; color: var(--muted); font-weight: normal; font-style: italic;">${escapeHtml(d.title || '')}</div>
@@ -4694,7 +4732,7 @@
                   </div>
                 </td>
                 <td style="padding: 0.6rem 0.5rem; text-align: right;">
-                  <button type="button" class="form-btn btn-confront-demon" data-id="${d.id}" style="padding: 0.3rem 0.75rem; font-size: 0.75rem; background: linear-gradient(135deg, #ef4444, #b91c1c); color: #fff; border: 1px solid #ef4444; border-radius: 6px; cursor: pointer; font-weight: 800;">
+                  <button type="button" class="form-btn btn-confront-demon" data-id="${escapeHtml(d.id)}" style="padding: 0.3rem 0.75rem; font-size: 0.75rem; background: linear-gradient(135deg, #ef4444, #b91c1c); color: #fff; border: 1px solid #ef4444; border-radius: 6px; cursor: pointer; font-weight: 800;">
                     Confront ⚔️
                   </button>
                 </td>
@@ -5418,7 +5456,7 @@
         currentCustomizations.guardian_locked_wpm = guardianLockedWPM;
         localStorage.setItem("sanctuary_settings", JSON.stringify(currentCustomizations));
         updateGuardianAndPeerSyncHUD();
-        if (angelModal && angelModal.classList.contains("active")) {
+        if (angelModal && angelModal.classList.contains("open")) {
           renderAngels();
         }
         if (ws && ws.readyState === WebSocket.OPEN) {
@@ -5824,14 +5862,29 @@
         const isAltGr = (e.ctrlKey && e.altKey) || (e.getModifierState && e.getModifierState("AltGraph"));
         if (e.key.length === 1 && ((!e.ctrlKey && !e.metaKey && !e.altKey) || isAltGr)) {
           e.preventDefault();
-          const now = Date.now();
-          if (e.key === lastProcessedChar && (now - lastProcessedTime) < 45) {
-            return;
-          }
+          if (e.repeat) return;
           lastProcessedChar = e.key;
-          lastProcessedTime = now;
+          lastProcessedTime = Date.now();
           processTypedChar(e.key);
         }
+      });
+
+      // Mobile / Android virtual keyboard fallback (soft keyboards emit key="Unidentified" / keyCode=229)
+      hiddenInput.addEventListener("input", (e) => {
+        if (isSpectator || e.isComposing) return;
+        const val = hiddenInput.value;
+        if (val.length > currentTyped.length && val.startsWith(currentTyped)) {
+          const added = val.slice(currentTyped.length);
+          for (const ch of added) {
+            processTypedChar(ch);
+          }
+        } else if (val.length < currentTyped.length) {
+          currentTyped = val;
+          renderTypingStage();
+          recordKeystrokeForWPM();
+          playKeyClick();
+        }
+        hiddenInput.value = currentTyped;
       });
 
       hiddenInput.addEventListener("compositionend", (e) => {
@@ -6573,19 +6626,32 @@
 
       // ---- WebSocket Connection ----
       function connect() {
+        if (ws) {
+          try {
+            ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+            ws.close();
+          } catch (_) {}
+        }
         const protocol = location.protocol === "https:" ? "wss" : "ws";
         const authToken = localStorage.getItem("auth_token") || "";
+        const anonToken = localStorage.getItem("anon_token") || "";
         const anonUidParam = localStorage.getItem("anon_uid") || (!uid.startsWith("acc_") ? uid : "");
-        ws = new WebSocket(`${protocol}://${location.host}/ws?uid=${encodeURIComponent(uid)}&trans=${encodeURIComponent(currentTrans)}&token=${encodeURIComponent(authToken)}&anon_uid=${encodeURIComponent(anonUidParam)}`);
+        ws = new WebSocket(`${protocol}://${location.host}/ws?uid=${encodeURIComponent(uid)}&trans=${encodeURIComponent(currentTrans)}&token=${encodeURIComponent(authToken)}&anon_uid=${encodeURIComponent(anonUidParam)}&anon_token=${encodeURIComponent(anonToken)}`);
 
         ws.onopen = () => {
           resetReconnectDelay();
+          isSpectator = false;
           verseRefEl.textContent = "Loading...";
           flushOfflineQueue();
         };
 
         ws.onmessage = (event) => {
-          const msg = JSON.parse(event.data);
+          let msg;
+          try {
+            msg = JSON.parse(event.data);
+          } catch (_) {
+            return;
+          }
 
           if (msg.type === "translations") {
             if (msg.content && !msg.content.startsWith("acc_")) {
@@ -6634,10 +6700,14 @@
 
           if (msg.type === "profile_updated" && msg.account) {
             userAccount = msg.account;
-            userDisplayName.textContent = msg.account.display_name;
-            userAvatarDot.style.background = msg.account.avatar_color;
-            userAvatarDot.textContent = msg.account.display_name[0].toUpperCase();
+            userDisplayName.textContent = msg.account.display_name || "Scribe";
+            userAvatarDot.style.background = sanitizeColor(msg.account.avatar_color, "#6366f1");
+            userAvatarDot.textContent = msg.account.display_name ? msg.account.display_name[0].toUpperCase() : "👤";
             showToast("Saved", "Profile updated successfully!", "✓");
+          }
+
+          if (msg.type === "spectator_state") {
+            isSpectator = msg.content === "true";
           }
 
           if (msg.type === "books") {
@@ -7106,13 +7176,13 @@
               updateTrackerButtonBadge();
               updateAngelHeaderBadges();
               updateGuardianAndPeerSyncHUD();
-              if (angelModal && angelModal.classList.contains("active")) {
+              if (angelModal && angelModal.classList.contains("open")) {
                 renderAngels();
               }
             }
             if (msg.unlocks) {
               availableUnlocks = msg.unlocks;
-              if (sanctuaryModal && sanctuaryModal.classList.contains("active")) {
+              if (sanctuaryModal && sanctuaryModal.classList.contains("open")) {
                 renderSanctuary();
               }
             }
@@ -7143,7 +7213,7 @@
             }
             localStorage.setItem("sanctuary_settings", JSON.stringify(currentCustomizations));
             updateGuardianAndPeerSyncHUD();
-            if (angelModal && angelModal.classList.contains("active")) {
+            if (angelModal && angelModal.classList.contains("open")) {
               renderAngels();
             }
             if (msg.content) {
@@ -7163,7 +7233,7 @@
             fireCelebrationFX();
             if (msg.unlocks) {
               availableUnlocks = msg.unlocks;
-              if (sanctuaryModal && sanctuaryModal.classList.contains("active")) {
+              if (sanctuaryModal && sanctuaryModal.classList.contains("open")) {
                 renderSanctuary();
               }
             } else {
@@ -7191,7 +7261,7 @@
               currentCustomizations.summon_tokens = msg.summon_tokens;
             }
             updateAngelHeaderBadges();
-            if (angelModal && angelModal.classList.contains("active")) {
+            if (angelModal && angelModal.classList.contains("open")) {
               renderAngels();
             }
             updateLiveWorldRibbon();
@@ -7223,7 +7293,7 @@
             if (angelProgressBar) angelProgressBar.style.width = "0%";
             updateGuardianAndPeerSyncHUD();
             updateAngelHeaderBadges();
-            if (angelModal && angelModal.classList.contains("active")) {
+            if (angelModal && angelModal.classList.contains("open")) {
               renderAngels();
             }
             updateLiveWorldRibbon();
@@ -7236,7 +7306,7 @@
               currentCustomizations = msg.sanctuary;
             }
             updateAngelHeaderBadges();
-            if (angelModal && angelModal.classList.contains("active")) {
+            if (angelModal && angelModal.classList.contains("open")) {
               renderAngels();
             }
             showToast("Summon Token Required", msg.content || "Complete a Book Review to earn a Summon Token for Big Mike!", "🪙");
@@ -7252,7 +7322,7 @@
             }
             updateGuardianAndPeerSyncHUD();
             updateAngelHeaderBadges();
-            if (angelModal && angelModal.classList.contains("active")) {
+            if (angelModal && angelModal.classList.contains("open")) {
               renderAngels();
             }
             if (msg.guardian_leveled_up && msg.sanctuary) {
@@ -7278,7 +7348,7 @@
             }
             updateGuardianAndPeerSyncHUD();
             updateAngelHeaderBadges();
-            if (angelModal && angelModal.classList.contains("active")) {
+            if (angelModal && angelModal.classList.contains("open")) {
               renderAngels();
             }
             showToast("🙌 Angelic Harmony Blessing!", msg.content || "Received +1 Angelic Aegis Ward & Fellowship Sync Buff!", "✨");
@@ -7294,7 +7364,7 @@
               currentCustomizations.summon_tokens = msg.summon_tokens;
             }
             updateAngelHeaderBadges();
-            if (angelModal && angelModal.classList.contains("active")) {
+            if (angelModal && angelModal.classList.contains("open")) {
               renderAngels();
             }
             showToast("🪙 Summon Token Earned!", msg.content || "Earned +1 Archangel Summon Token!", "🪙");
@@ -7307,7 +7377,7 @@
               if (angelPaceHUD) angelPaceHUD.style.display = "flex";
               if (angelHUDName) angelHUDName.textContent = `${msg.angel.icon || '🕊️'} ${msg.angel.name} (${msg.angel.wpm} WPM)`;
               updateAngelHeaderBadges();
-              if (angelModal && angelModal.classList.contains("active")) {
+              if (angelModal && angelModal.classList.contains("open")) {
                 renderAngels();
               }
               showToast("Returned to Guardian", `${msg.angel.name} is active alongside you.`, "🕊️");
@@ -7315,7 +7385,7 @@
               activeAngelCompanion = null;
               if (angelPaceHUD) angelPaceHUD.style.display = "none";
               updateAngelHeaderBadges();
-              if (angelModal && angelModal.classList.contains("active")) {
+              if (angelModal && angelModal.classList.contains("open")) {
                 renderAngels();
               }
               showToast("Angel Dismissed", "Companion returned to the heavens", "🕊️");
@@ -7389,6 +7459,7 @@
           }
 
           if (msg.type === "sync_complete") {
+            try { localStorage.removeItem("offline_queue"); } catch (_) {}
             if (msg.streak) {
               userStreak = msg.streak;
               updateStreakUI();
@@ -7514,7 +7585,7 @@
             if (msg.max_demons !== undefined) globalMaxDemons = msg.max_demons;
             if (msg.sanctification !== undefined) globalSanctification = msg.sanctification;
             updateTrackerButtonBadge();
-            if (demonTrackerModal && demonTrackerModal.classList.contains("active")) {
+            if (demonTrackerModal && demonTrackerModal.classList.contains("open")) {
               renderDemonTracker(wildDemonsCache, trackerUnlocked, demonsDefeatedCount);
             }
             updateLiveWorldRibbon();
@@ -7527,7 +7598,7 @@
             showSwarmBanner(msg.swarm_event);
             appendMessage(msg.swarm_event, "badge-notice");
             updateTrackerButtonBadge();
-            if (demonTrackerModal && demonTrackerModal.classList.contains("active")) {
+            if (demonTrackerModal && demonTrackerModal.classList.contains("open")) {
               renderDemonTracker(wildDemonsCache, trackerUnlocked, demonsDefeatedCount);
             }
             updateLiveWorldRibbon();
@@ -7665,9 +7736,13 @@
         btnBookReview.title = locked ? "Book Review (Locked until all verses completed)" : "Book Review & Reflection (Unlocked)";
       }
 
-      btnExitMode.onclick = () => { ws.send(JSON.stringify({ type: "exit_mode" })); };
+      btnExitMode.onclick = () => { safeWsSend({ type: "exit_mode" }); };
 
+      const demonEffectTimers = [];
       function clearDemonEffects() {
+        while (demonEffectTimers.length > 0) {
+          clearTimeout(demonEffectTimers.pop());
+        }
         demonShroudedIndices.clear();
         demonCorruptedIndices.clear();
         demonTaintedIndices.clear();
@@ -7688,8 +7763,8 @@
           gEl = document.createElement("div");
           gEl.className = "ghost-cursor" + (ghost.is_demon ? " is-demon" : (ghost.is_angel ? " is-angel" : ""));
           gEl.innerHTML = `
-            <span class="ghost-tag" style="background: ${escapeHtml(ghost.avatar_color || '#6366f1')};">${escapeHtml(ghost.display_name)} (${ghost.wpm}wpm)</span>
-            <span class="ghost-caret" style="color: ${escapeHtml(ghost.avatar_color || '#6366f1')};"></span>
+            <span class="ghost-tag" style="background: ${sanitizeColor(ghost.avatar_color, '#6366f1')};">${escapeHtml(ghost.display_name)} (${ghost.wpm}wpm)</span>
+            <span class="ghost-caret" style="color: ${sanitizeColor(ghost.avatar_color, '#6366f1')};"></span>
           `;
           ghostCursorsContainer.appendChild(gEl);
           activeGhosts.set(ghost.uid, gEl);
@@ -7734,11 +7809,11 @@
                 if (ch && !ch.classList.contains("correct")) {
                   ch.classList.add("demon-shrouded");
                 }
-                setTimeout(() => {
+                demonEffectTimers.push(setTimeout(() => {
                   demonShroudedIndices.delete(targetIdx);
                   const chCurrent = verseReader ? verseReader.children[targetIdx] : null;
                   if (chCurrent) chCurrent.classList.remove("demon-shrouded");
-                }, 2800);
+                }, 2800));
               }
             }
           } else if (ghost.cast_ability === "typo") {
@@ -7749,11 +7824,11 @@
               if (ch && !ch.classList.contains("correct")) {
                 ch.classList.add("demon-corrupted");
               }
-              setTimeout(() => {
+              demonEffectTimers.push(setTimeout(() => {
                 demonCorruptedIndices.delete(targetIdx);
                 const chCurrent = verseReader ? verseReader.children[targetIdx] : null;
                 if (chCurrent) chCurrent.classList.remove("demon-corrupted");
-              }, 3200);
+              }, 3200));
             }
           }
         } else if (ghost.is_angel) {
@@ -8238,7 +8313,7 @@
           div.innerHTML = `
             <div class="comment-meta">
               <div class="comment-author-wrap">
-                <span class="avatar-dot" style="background: ${escapeHtml(c.avatar_color || '#6366f1')};">${c.display_name ? escapeHtml(c.display_name[0].toUpperCase()) : '👤'}</span>
+                <span class="avatar-dot" style="background: ${sanitizeColor(c.avatar_color, '#6366f1')};">${c.display_name ? escapeHtml(c.display_name[0].toUpperCase()) : '👤'}</span>
                 <span class="comment-author-name">${escapeHtml(c.display_name || 'Anonymous')}</span>
                 ${c.streak_days > 0 ? `<span class="comment-streak-badge">🔥 ${c.streak_days}</span>` : ''}
                 ${c.is_private ? `<span style="font-size:0.68rem; color:#f59e0b; font-weight:700;">🔒 Personal Journal</span>` : ''}
@@ -8318,9 +8393,9 @@
         const div = document.createElement("div");
         div.className = "chat-msg";
         div.innerHTML = `
-          <span class="avatar-dot" style="background: ${escapeHtml(m.avatar_color || '#6366f1')};">${m.display_name ? escapeHtml(m.display_name[0].toUpperCase()) : '👤'}</span>
+          <span class="avatar-dot" style="background: ${sanitizeColor(m.avatar_color, '#6366f1')};">${m.display_name ? escapeHtml(m.display_name[0].toUpperCase()) : '👤'}</span>
           <div class="chat-bubble">
-            <div class="chat-sender" style="color: ${escapeHtml(m.avatar_color || 'var(--text)')};">${escapeHtml(m.display_name)}</div>
+            <div class="chat-sender" style="color: ${sanitizeColor(m.avatar_color, 'var(--text)')};">${escapeHtml(m.display_name)}</div>
             <div>${escapeHtml(m.content)}</div>
           </div>
         `;
@@ -8349,7 +8424,7 @@
             html += `
               <tr>
                 <td><span class="rank-badge ${rankClass}">${e.rank}</span></td>
-                <td><span style="font-weight:700; color:${escapeHtml(e.avatar_color || 'var(--text)')};">${escapeHtml(e.display_name)}</span></td>
+                <td><span style="font-weight:700; color:${sanitizeColor(e.avatar_color, 'var(--text)')};">${escapeHtml(e.display_name)}</span></td>
                 <td><b>${e.score}</b></td>
                 <td style="color:var(--muted);">${escapeHtml(e.sub_text)}</td>
               </tr>
@@ -8387,7 +8462,7 @@
         let html = `<table class="leaderboard-table"><thead><tr><th>Book</th><th>Speed</th><th>Characters</th><th>Date</th></tr></thead><tbody>`;
         an.recent_sessions.forEach((s) => {
           const dStr = new Date(s.date).toLocaleDateString(undefined, { month: "short", day: "numeric" });
-          html += `<tr><td><b>${s.book_name}</b></td><td>${s.wpm} WPM</td><td>${s.chars}</td><td>${dStr}</td></tr>`;
+          html += `<tr><td><b>${escapeHtml(s.book_name)}</b></td><td>${s.wpm} WPM</td><td>${s.chars}</td><td>${escapeHtml(dStr)}</td></tr>`;
         });
         html += `</tbody></table>`;
         sCont.innerHTML = html;
@@ -8514,22 +8589,22 @@
 
           let previewHtml = "";
           if (item.category === "color") {
-            previewHtml = `<span class="unlock-swatch" style="background:${item.preview};"></span>`;
+            previewHtml = `<span class="unlock-swatch" style="background:${sanitizeColor(item.preview, '#34d399')};"></span>`;
           } else if (item.category === "fx") {
-            previewHtml = `<span style="font-size:1.4rem;">${item.preview || "✨"}</span>`;
+            previewHtml = `<span style="font-size:1.4rem;">${escapeHtml(item.preview || "✨")}</span>`;
           } else {
-            previewHtml = `<span style="font-weight:700; font-size:0.85rem; color:var(--accent);">${item.preview || ""}</span>`;
+            previewHtml = `<span style="font-weight:700; font-size:0.85rem; color:var(--accent);">${escapeHtml(item.preview || "")}</span>`;
           }
 
           card.innerHTML = `
             <div>
               <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.4rem;">
-                <h4 style="margin:0; font-size:0.95rem; color:var(--text);">${item.name}</h4>
+                <h4 style="margin:0; font-size:0.95rem; color:var(--text);">${escapeHtml(item.name)}</h4>
                 ${previewHtml}
               </div>
-              <p style="margin:0 0 0.4rem; font-size:0.78rem; color:var(--muted); line-height:1.35;">${item.description}</p>
+              <p style="margin:0 0 0.4rem; font-size:0.78rem; color:var(--muted); line-height:1.35;">${escapeHtml(item.description)}</p>
               <p style="margin:0; font-size:0.74rem; font-weight:700; color:${item.unlocked ? 'var(--success)' : '#f59e0b'};">
-                ${item.unlocked ? '✓ Unlocked' : '🔒 ' + item.requirement}
+                ${item.unlocked ? '✓ Unlocked' : '🔒 ' + escapeHtml(item.requirement)}
               </p>
             </div>
             <div style="margin-top:0.5rem;">
@@ -8590,7 +8665,7 @@
           row.innerHTML = `
             <div style="display:flex; align-items:center; gap:0.45rem; flex-wrap:wrap;">
               <span style="font-size:1.05rem;">🕊️</span>
-              <span style="font-weight:800; color:${escapeHtml(rg.owner_color || '#c084fc')};">${escapeHtml(rg.name || ((rg.owner_name || 'Scribe') + "'s Guardian"))}</span>
+              <span style="font-weight:800; color:${sanitizeColor(rg.owner_color, '#c084fc')};">${escapeHtml(rg.name || ((rg.owner_name || 'Scribe') + "'s Guardian"))}</span>
               ${isSelf ? '<span style="font-size:0.66rem; color:#f59e0b; font-weight:800;">(YOU)</span>' : ''}
               <span style="font-size:0.7rem; color:var(--muted);">Lv. ${rg.level || 1} · ${rg.wpm || 40} WPM</span>
               ${statusBadge}
@@ -8634,7 +8709,7 @@
         if (btnAngelCompanionPill) {
           if (activeAngelCompanion) {
             btnAngelCompanionPill.classList.add("active");
-            btnAngelCompanionPill.innerHTML = `<span>${activeAngelCompanion.icon || "👼"}</span><span>${activeAngelCompanion.name} (${activeAngelCompanion.wpm} WPM)</span>`;
+            btnAngelCompanionPill.innerHTML = `<span>${escapeHtml(activeAngelCompanion.icon || "👼")}</span><span>${escapeHtml(activeAngelCompanion.name)} (${activeAngelCompanion.wpm} WPM)</span>`;
             btnAngelCompanionPill.title = `Angel companion active. Click to change or dismiss.`;
           } else {
             btnAngelCompanionPill.classList.remove("active");
@@ -8688,15 +8763,15 @@
             card.innerHTML = `
               <div>
                 <div style="display:flex; justify-content:space-between; align-items:center;">
-                  <span style="font-size:1.8rem; filter: drop-shadow(0 0 10px rgba(168,85,247,0.5));">${ang.icon}</span>
+                  <span style="font-size:1.8rem; filter: drop-shadow(0 0 10px rgba(168,85,247,0.5));">${escapeHtml(ang.icon)}</span>
                   <div style="display:flex; gap:0.4rem; align-items:center; flex-wrap:wrap;">
                     <span style="font-size:0.68rem; font-weight:800; background:rgba(16,185,129,0.2); border:1px solid rgba(16,185,129,0.4); padding:0.15rem 0.5rem; border-radius:999px; color:#6ee7b7;">👻 PERSISTENT GHOST</span>
-                    <span style="font-size:0.75rem; font-weight:800; background:rgba(255,255,255,0.08); padding:0.2rem 0.5rem; border-radius:999px; color:${ang.color};">${ang.wpm} WPM</span>
+                    <span style="font-size:0.75rem; font-weight:800; background:rgba(255,255,255,0.08); padding:0.2rem 0.5rem; border-radius:999px; color:${sanitizeColor(ang.color, '#a855f7')};">${ang.wpm} WPM</span>
                   </div>
                 </div>
                 <h4 style="margin:0.4rem 0 0.15rem; font-size:1.1rem; color:var(--text);">${escapeHtml(ang.name)}</h4>
-                <span style="font-size:0.78rem; color:${ang.color}; font-weight:700;">${ang.title}</span>
-                <p style="margin:0.4rem 0; font-size:0.78rem; color:var(--muted); line-height:1.4;">${ang.description}</p>
+                <span style="font-size:0.78rem; color:${sanitizeColor(ang.color, '#a855f7')}; font-weight:700;">${escapeHtml(ang.title)}</span>
+                <p style="margin:0.4rem 0; font-size:0.78rem; color:var(--muted); line-height:1.4;">${escapeHtml(ang.description)}</p>
 
                 <!-- Expandable / Collapsible Guardian RPG Stats & Sync Leveling -->
                 <div class="collapsible-section guardian-stats-section" style="margin: 0.5rem 0; border-color: rgba(168,85,247,0.35);">
@@ -8865,12 +8940,12 @@
             card.innerHTML = `
               <div>
                 <div style="display:flex; justify-content:space-between; align-items:center;">
-                  <span style="font-size:1.6rem;">${ang.icon}</span>
-                  <span style="font-size:0.75rem; font-weight:800; background:rgba(255,255,255,0.08); padding:0.2rem 0.5rem; border-radius:999px; color:${ang.color};">${displayWpm} WPM</span>
+                  <span style="font-size:1.6rem;">${escapeHtml(ang.icon)}</span>
+                  <span style="font-size:0.75rem; font-weight:800; background:rgba(255,255,255,0.08); padding:0.2rem 0.5rem; border-radius:999px; color:${sanitizeColor(ang.color, '#fbbf24')};">${displayWpm} WPM</span>
                 </div>
                 <h4 style="margin:0.4rem 0 0.15rem; font-size:1rem; color:var(--text);">${escapeHtml(ang.name)}</h4>
-                <span style="font-size:0.75rem; color:${ang.color}; font-weight:600;">${ang.title}</span>
-                <p style="margin:0.4rem 0 0.5rem; font-size:0.78rem; color:var(--muted); line-height:1.35;">${ang.description}</p>
+                <span style="font-size:0.75rem; color:${sanitizeColor(ang.color, '#fbbf24')}; font-weight:600;">${escapeHtml(ang.title)}</span>
+                <p style="margin:0.4rem 0 0.5rem; font-size:0.78rem; color:var(--muted); line-height:1.35;">${escapeHtml(ang.description)}</p>
                 ${costBadgeHtml}
 
                 <!-- Level Stepper -->
@@ -8918,7 +8993,7 @@
         if (btnAngelCompanionPill) {
           if (activeAngelCompanion) {
             btnAngelCompanionPill.classList.add("active");
-            btnAngelCompanionPill.innerHTML = `<span>${activeAngelCompanion.icon || "👼"}</span><span>${activeAngelCompanion.name} (${activeAngelCompanion.wpm} WPM)</span>`;
+            btnAngelCompanionPill.innerHTML = `<span>${escapeHtml(activeAngelCompanion.icon || "👼")}</span><span>${escapeHtml(activeAngelCompanion.name)} (${activeAngelCompanion.wpm} WPM)</span>`;
             btnAngelCompanionPill.title = `Angel companion active. Click to change or dismiss.`;
           } else {
             btnAngelCompanionPill.classList.remove("active");
@@ -8968,12 +9043,12 @@
           card.innerHTML = `
             <div>
               <div style="display:flex; justify-content:space-between; align-items:center;">
-                <span style="font-size:1.6rem; filter: drop-shadow(0 0 8px rgba(239,68,68,0.6));">${dmn.icon}</span>
+                <span style="font-size:1.6rem; filter: drop-shadow(0 0 8px rgba(239,68,68,0.6));">${escapeHtml(dmn.icon)}</span>
                 <span style="font-size:0.75rem; font-weight:800; background:rgba(239,68,68,0.18); border:1px solid rgba(239,68,68,0.35); padding:0.2rem 0.5rem; border-radius:999px; color:#f87171;">${displayWpm} WPM</span>
               </div>
               <h4 style="margin:0.4rem 0 0.15rem; font-size:1rem; color:#f87171;">${escapeHtml(dmn.name)}</h4>
-              <span style="font-size:0.75rem; color:#fca5a5; font-weight:600;">${dmn.title}</span>
-              <p style="margin:0.4rem 0 0.5rem; font-size:0.78rem; color:var(--muted); line-height:1.35;">${dmn.description}</p>
+              <span style="font-size:0.75rem; color:#fca5a5; font-weight:600;">${escapeHtml(dmn.title)}</span>
+              <p style="margin:0.4rem 0 0.5rem; font-size:0.78rem; color:var(--muted); line-height:1.35;">${escapeHtml(dmn.description)}</p>
 
               <!-- Level Stepper -->
               <div style="display:flex; justify-content:space-between; align-items:center; background:rgba(0,0,0,0.3); padding:0.35rem 0.5rem; border-radius:8px; border:1px solid rgba(239,68,68,0.25); margin:0.4rem 0;">
@@ -9105,7 +9180,7 @@
         if (bossStrikesFeed) {
           const conquers = raid.conquerors || raid.recent_conquerors || [];
           if (conquers.length === 0) {
-            bossStrikesFeed.innerHTML = `<p style="font-size:0.8rem; color:var(--muted); text-align:center; margin:0.5rem 0;">No strikes recorded yet. Be the first to strike ${raid.boss_name}!</p>`;
+            bossStrikesFeed.innerHTML = `<p style="font-size:0.8rem; color:var(--muted); text-align:center; margin:0.5rem 0;">No strikes recorded yet. Be the first to strike ${escapeHtml(raid.boss_name)}!</p>`;
           } else {
             bossStrikesFeed.innerHTML = conquers.slice(-8).reverse().map(c => `
               <div style="display:flex; justify-content:space-between; align-items:center; background:rgba(0,0,0,0.25); padding:0.4rem 0.6rem; border-radius:6px; font-size:0.8rem; border-left:3px solid ${c.is_critical ? '#f59e0b' : '#ef4444'};">
@@ -9308,18 +9383,7 @@
       if (btnWatchGlobalAngel) {
         btnWatchGlobalAngel.onclick = () => {
           closeModal(angelModal);
-          if (globalAngelStatus && globalAngelStatus.book_name) {
-            if (selectedBook !== globalAngelStatus.book_name) {
-              selectedBook = globalAngelStatus.book_name;
-              bookSelect.value = selectedBook;
-              ws.send(JSON.stringify({ type: "select_book", content: selectedBook }));
-            }
-            if (globalAngelStatus.verse) {
-              setTimeout(() => {
-                ws.send(JSON.stringify({ type: "jump_verse", number: globalAngelStatus.verse }));
-              }, 300);
-            }
-          }
+          safeWsSend({ type: "watch_global_angel" });
           if (!isSpectator) {
             btnToggleSpectator.click();
           }
@@ -9344,7 +9408,22 @@
       function showToast(title, desc, icon = "🏆") {
         const t = document.createElement("div");
         t.className = "toast";
-        t.innerHTML = `<span style="font-size:1.5rem;">${icon}</span><div><p style="font-weight:800; font-size:0.88rem; margin:0; color:var(--accent);">${title}</p><p style="font-size:0.78rem; margin:0; color:var(--muted);">${desc}</p></div>`;
+        t.setAttribute("role", "status");
+        t.setAttribute("aria-live", "polite");
+        const iconSpan = document.createElement("span");
+        iconSpan.style.fontSize = "1.5rem";
+        iconSpan.textContent = icon != null ? String(icon) : "🏆";
+        const body = document.createElement("div");
+        const titleEl = document.createElement("p");
+        titleEl.style.cssText = "font-weight:800; font-size:0.88rem; margin:0; color:var(--accent);";
+        titleEl.textContent = title != null ? String(title) : "";
+        const descEl = document.createElement("p");
+        descEl.style.cssText = "font-size:0.78rem; margin:0; color:var(--muted);";
+        descEl.textContent = desc != null ? String(desc) : "";
+        body.appendChild(titleEl);
+        body.appendChild(descEl);
+        t.appendChild(iconSpan);
+        t.appendChild(body);
         document.body.appendChild(t);
         setTimeout(() => {
           t.style.transition = "opacity 0.4s ease, transform 0.4s ease";

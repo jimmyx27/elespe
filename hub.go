@@ -29,6 +29,70 @@ type Client struct {
 
 	rateMu sync.Mutex
 	rates  map[string]msgRate
+
+	sendMu     sync.Mutex
+	send       chan Message
+	sendClosed bool
+}
+
+func (c *Client) startWriter() {
+	if c == nil || c.conn == nil || c.conn.conn == nil {
+		return
+	}
+	c.sendMu.Lock()
+	if c.send != nil || c.sendClosed {
+		c.sendMu.Unlock()
+		return
+	}
+	ch := make(chan Message, 64)
+	c.send = ch
+	c.sendMu.Unlock()
+
+	go func() {
+		for msg := range ch {
+			if err := c.conn.WriteJSON(msg); err != nil {
+				_ = c.conn.Close()
+				return
+			}
+		}
+	}()
+}
+
+func (c *Client) enqueue(msg Message) {
+	if c == nil {
+		return
+	}
+	c.sendMu.Lock()
+	ch := c.send
+	closed := c.sendClosed
+	if !closed && ch != nil {
+		select {
+		case ch <- msg:
+		default:
+			// Drop broadcast frame for slow/stalled consumer instead of head-of-line blocking Hub
+		}
+		c.sendMu.Unlock()
+		return
+	}
+	c.sendMu.Unlock()
+	if !closed && c.conn != nil {
+		_ = c.conn.WriteJSON(msg)
+	}
+}
+
+func (c *Client) closeSend() {
+	if c == nil {
+		return
+	}
+	c.sendMu.Lock()
+	if !c.sendClosed {
+		c.sendClosed = true
+		if c.send != nil {
+			close(c.send)
+			c.send = nil
+		}
+	}
+	c.sendMu.Unlock()
 }
 
 func (c *Client) allowMsg(kind string, limit int, window time.Duration) bool {
@@ -59,6 +123,8 @@ type Hub struct {
 	clients    map[*Client]bool
 	register   chan *Client
 	unregister chan *Client
+	stopChan   chan struct{}
+	stopOnce   sync.Once
 	mu         sync.RWMutex
 }
 
@@ -67,9 +133,19 @@ var globalHub *Hub
 func newHub() *Hub {
 	return &Hub{
 		clients:    make(map[*Client]bool),
-		register:   make(chan *Client),
-		unregister: make(chan *Client),
+		register:   make(chan *Client, 32),
+		unregister: make(chan *Client, 32),
+		stopChan:   make(chan struct{}),
 	}
+}
+
+func (h *Hub) Stop() {
+	if h == nil {
+		return
+	}
+	h.stopOnce.Do(func() {
+		close(h.stopChan)
+	})
 }
 
 func (h *Hub) run() {
@@ -78,7 +154,17 @@ func (h *Hub) run() {
 
 	for {
 		select {
+		case <-h.stopChan:
+			h.mu.Lock()
+			for c := range h.clients {
+				c.closeSend()
+				delete(h.clients, c)
+			}
+			h.mu.Unlock()
+			return
+
 		case client := <-h.register:
+			client.startWriter()
 			h.mu.Lock()
 			h.clients[client] = true
 			h.mu.Unlock()
@@ -86,10 +172,17 @@ func (h *Hub) run() {
 
 		case client := <-h.unregister:
 			h.mu.Lock()
+			var prevTrans, prevBook string
+			var prevCh, prevV int
 			if _, ok := h.clients[client]; ok {
+				prevTrans, prevBook, prevCh, prevV = client.Translation, client.Book, client.Chapter, client.Verse
 				delete(h.clients, client)
 			}
 			h.mu.Unlock()
+			client.closeSend()
+			if prevBook != "" {
+				h.sendVerseTypersCount(prevTrans, prevBook, prevCh, prevV)
+			}
 			h.broadcastCrowdMetrics()
 
 		case <-ticker.C:
@@ -99,11 +192,18 @@ func (h *Hub) run() {
 }
 
 func (h *Hub) Register(c *Client) {
-	h.register <- c
+	select {
+	case h.register <- c:
+	case <-h.stopChan:
+	}
 }
 
 func (h *Hub) Unregister(c *Client) {
-	h.unregister <- c
+	select {
+	case h.unregister <- c:
+	case <-h.stopChan:
+		c.closeSend()
+	}
 }
 
 func (h *Hub) UpdateClientIdentity(c *Client, displayName, color string, streakDays int) {
@@ -114,8 +214,54 @@ func (h *Hub) UpdateClientIdentity(c *Client, displayName, color string, streakD
 	c.StreakDays = streakDays
 }
 
+func (h *Hub) UpdateClientAccount(c *Client, uid, displayName, color string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	c.UID = uid
+	c.DisplayName = displayName
+	c.AvatarColor = color
+}
+
+func (h *Hub) SetClientStreak(c *Client, streakDays int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	c.StreakDays = streakDays
+}
+
+func (h *Hub) SetClientTranslation(c *Client, trans string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	c.Translation = trans
+}
+
+func (h *Hub) ToggleClientSpectator(c *Client) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	c.IsSpectator = !c.IsSpectator
+	return c.IsSpectator
+}
+
+func (h *Hub) SetClientVerseStartTime(c *Client, t time.Time) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	c.VerseStartTime = t
+}
+
+func (h *Hub) GetClientProfile(c *Client) (displayName, avatarColor string, streakDays int) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return c.DisplayName, c.AvatarColor, c.StreakDays
+}
+
+func (h *Hub) GetClientLocation(c *Client) (trans, book string, chapter, verse int) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return c.Translation, c.Book, c.Chapter, c.Verse
+}
+
 func (h *Hub) UpdateClientLocation(c *Client, trans, book string, chapter, verse int) {
 	h.mu.Lock()
+	prevTrans, prevBook, prevCh, prevV := c.Translation, c.Book, c.Chapter, c.Verse
 	c.Translation = trans
 	c.Book = book
 	c.Chapter = chapter
@@ -123,6 +269,9 @@ func (h *Hub) UpdateClientLocation(c *Client, trans, book string, chapter, verse
 	c.CharIndex = 0
 	h.mu.Unlock()
 
+	if prevBook != "" && (prevTrans != trans || prevBook != book || prevCh != chapter || prevV != verse) {
+		h.sendVerseTypersCount(prevTrans, prevBook, prevCh, prevV)
+	}
 	h.sendVerseTypersCount(trans, book, chapter, verse)
 }
 
@@ -139,10 +288,10 @@ func (h *Hub) UpdateCursor(c *Client, charIndex, wpm int) {
 	color := c.AvatarColor
 
 	// Find peers on same passage to send ghost cursor
-	var peers []*safeConn
+	var peers []*Client
 	for peer := range h.clients {
 		if peer != c && peer.Translation == trans && peer.Book == book && peer.Chapter == chapter && peer.Verse == verse {
-			peers = append(peers, peer.conn)
+			peers = append(peers, peer)
 		}
 	}
 	h.mu.Unlock()
@@ -158,36 +307,36 @@ func (h *Hub) UpdateCursor(c *Client, charIndex, wpm int) {
 		},
 	}
 
-	for _, conn := range peers {
-		_ = conn.WriteJSON(ghostMsg)
+	for _, peer := range peers {
+		peer.enqueue(ghostMsg)
 	}
 }
 
 func (h *Hub) broadcastAll(out Message) {
 	h.mu.RLock()
-	conns := make([]*safeConn, 0, len(h.clients))
+	targets := make([]*Client, 0, len(h.clients))
 	for c := range h.clients {
-		conns = append(conns, c.conn)
+		targets = append(targets, c)
 	}
 	h.mu.RUnlock()
 
-	for _, conn := range conns {
-		_ = conn.WriteJSON(out)
+	for _, c := range targets {
+		c.enqueue(out)
 	}
 }
 
 func (h *Hub) broadcastToVerse(trans, book string, chapter, verse int, out Message) {
 	h.mu.RLock()
-	var peers []*safeConn
+	var peers []*Client
 	for peer := range h.clients {
 		if peer.Translation == trans && peer.Book == book && peer.Chapter == chapter && peer.Verse == verse {
-			peers = append(peers, peer.conn)
+			peers = append(peers, peer)
 		}
 	}
 	h.mu.RUnlock()
 
-	for _, conn := range peers {
-		_ = conn.WriteJSON(out)
+	for _, peer := range peers {
+		peer.enqueue(out)
 	}
 }
 
@@ -224,27 +373,27 @@ func (h *Hub) IsUserConnected(uid string) bool {
 
 func (h *Hub) SendToUID(uid string, msg Message) {
 	h.mu.RLock()
-	var targets []*safeConn
+	var targets []*Client
 	for c := range h.clients {
 		if c.UID == uid {
-			targets = append(targets, c.conn)
+			targets = append(targets, c)
 		}
 	}
 	h.mu.RUnlock()
 
-	for _, conn := range targets {
-		_ = conn.WriteJSON(msg)
+	for _, c := range targets {
+		c.enqueue(msg)
 	}
 }
 
 func (h *Hub) sendVerseTypersCount(trans, book string, chapter, verse int) {
 	h.mu.RLock()
-	var peers []*safeConn
+	var peers []*Client
 	count := 0
 	for peer := range h.clients {
 		if peer.Translation == trans && peer.Book == book && peer.Chapter == chapter && peer.Verse == verse {
 			count++
-			peers = append(peers, peer.conn)
+			peers = append(peers, peer)
 		}
 	}
 	h.mu.RUnlock()
@@ -254,8 +403,8 @@ func (h *Hub) sendVerseTypersCount(trans, book string, chapter, verse int) {
 		TypersCount: count,
 		Book:        book,
 	}
-	for _, conn := range peers {
-		_ = conn.WriteJSON(msg)
+	for _, peer := range peers {
+		peer.enqueue(msg)
 	}
 }
 
@@ -268,10 +417,9 @@ func (h *Hub) broadcastCrowdMetrics() {
 			typersByBook[c.Book]++
 		}
 	}
-	// Copy client conns
-	conns := make([]*safeConn, 0, len(h.clients))
+	targets := make([]*Client, 0, len(h.clients))
 	for c := range h.clients {
-		conns = append(conns, c.conn)
+		targets = append(targets, c)
 	}
 	h.mu.RUnlock()
 
@@ -279,7 +427,7 @@ func (h *Hub) broadcastCrowdMetrics() {
 	trendingBook := "Genesis"
 	maxCount := 0
 	for b, count := range typersByBook {
-		if count > maxCount {
+		if count > maxCount || (count == maxCount && b < trendingBook) {
 			maxCount = count
 			trendingBook = b
 		}
@@ -296,17 +444,17 @@ func (h *Hub) broadcastCrowdMetrics() {
 		Metrics: metrics,
 	}
 
-	for _, conn := range conns {
-		_ = conn.WriteJSON(msg)
+	for _, c := range targets {
+		c.enqueue(msg)
 	}
 }
 
 func (h *Hub) BroadcastChatMessage(msg ChatMessage) {
 	h.mu.RLock()
-	conns := make([]*safeConn, 0, len(h.clients))
+	targets := make([]*Client, 0, len(h.clients))
 	for c := range h.clients {
 		if msg.Channel == "global" || c.Book == msg.Channel {
-			conns = append(conns, c.conn)
+			targets = append(targets, c)
 		}
 	}
 	h.mu.RUnlock()
@@ -315,8 +463,8 @@ func (h *Hub) BroadcastChatMessage(msg ChatMessage) {
 		Type:        "chat_message",
 		ChatMessage: &msg,
 	}
-	for _, conn := range conns {
-		_ = conn.WriteJSON(out)
+	for _, c := range targets {
+		c.enqueue(out)
 	}
 }
 
@@ -425,14 +573,14 @@ func (h *Hub) BroadcastDemonEscaped(trans, book string, chapter, verse int, demo
 		Translation: trans,
 	}
 	h.mu.RLock()
-	conns := make([]*safeConn, 0, 2)
+	targets := make([]*Client, 0, 2)
 	for peer := range h.clients {
 		if peer.Translation == trans && ((peer.Book == book && peer.Chapter == chapter && peer.Verse == verse) || (peer.Book == nextVerse.BookName && peer.Chapter == nextVerse.Chapter && peer.Verse == nextVerse.Verse)) {
-			conns = append(conns, peer.conn)
+			targets = append(targets, peer)
 		}
 	}
 	h.mu.RUnlock()
-	for _, conn := range conns {
-		_ = conn.WriteJSON(msg)
+	for _, peer := range targets {
+		peer.enqueue(msg)
 	}
 }

@@ -7,13 +7,16 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -39,7 +42,7 @@ type publicFS struct {
 }
 
 func (f publicFS) Open(name string) (fs.File, error) {
-	if strings.HasSuffix(name, ".json") && name != "manifest.json" {
+	if name == "admin.html" || (strings.HasSuffix(name, ".json") && name != "manifest.json") {
 		return nil, fs.ErrNotExist
 	}
 	return f.FS.Open(name)
@@ -92,7 +95,7 @@ var (
 
 func isSpanishTranslation(trans string) bool {
 	t := strings.ToLower(strings.TrimSpace(trans))
-	return t == "rvr1909" || strings.HasPrefix(t, "es") || strings.HasPrefix(t, "rvr")
+	return t == "rvr1909" || t == "es" || strings.HasPrefix(t, "es-") || strings.HasPrefix(t, "es_") || strings.HasPrefix(t, "rvr")
 }
 
 func getBookGuide(trans, book string) (BookGuide, bool) {
@@ -310,9 +313,11 @@ func loadTranslationsAndGuides() error {
 		}
 
 		byBook := make(map[string][]Verse)
+		verseIndex := make(map[string]int, len(parsed.Verses))
 		cleanedVerses := make([]Verse, 0, len(parsed.Verses))
 		for _, v := range parsed.Verses {
 			v.Text = cleanVerseText(v.Text)
+			verseIndex[verseLookupKey(v.BookName, v.Chapter, v.Verse)] = len(cleanedVerses)
 			cleanedVerses = append(cleanedVerses, v)
 			byBook[v.BookName] = append(byBook[v.BookName], v)
 		}
@@ -325,6 +330,7 @@ func loadTranslationsAndGuides() error {
 			},
 			Verses:         cleanedVerses,
 			VersesByBook:   byBook,
+			VerseIndex:     verseIndex,
 			CanonicalBooks: canonicalOrder,
 		}
 		translations[m.id] = td
@@ -643,11 +649,39 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	uid := r.URL.Query().Get("uid")
-	token := r.URL.Query().Get("token")
+	activeStore := store
+	activeHub := globalHub
+	activeAngelMgr := getGlobalAngelManager()
+	activeDemonMgr := getGlobalDemonManager()
+
+	ctx := context.Background()
+
+	uid := strings.TrimSpace(r.URL.Query().Get("uid"))
+	token := strings.TrimSpace(r.URL.Query().Get("token"))
 	anonQueryUID := strings.TrimSpace(r.URL.Query().Get("anon_uid"))
-	if uid == "" || (strings.HasPrefix(uid, "acc_") && !verifyAuthToken(uid, token)) {
-		if anonQueryUID != "" && !strings.HasPrefix(anonQueryUID, "acc_") {
+	anonQueryToken := strings.TrimSpace(r.URL.Query().Get("anon_token"))
+
+	if !isValidClientUID(uid) {
+		uid = ""
+	}
+	if !isValidClientUID(anonQueryUID) || strings.HasPrefix(anonQueryUID, "acc_") {
+		anonQueryUID = ""
+	}
+
+	// Authenticate accounts AND returning guests (preventing guest UID hijacking)
+	uidValid := false
+	if uid != "" {
+		if strings.HasPrefix(uid, "acc_") {
+			uidValid = verifyAuthToken(uid, token)
+		} else if activeStore.UserExists(ctx, uid) || token != "" {
+			uidValid = verifyAuthToken(uid, token)
+		} else {
+			// Brand-new guest UID (not yet in store) is allowed on initial connect and immediately gets a signed token
+			uidValid = true
+		}
+	}
+	if !uidValid {
+		if anonQueryUID != "" && (!activeStore.UserExists(ctx, anonQueryUID) || verifyAuthToken(anonQueryUID, anonQueryToken) || verifyAuthToken(anonQueryUID, token)) {
 			uid = anonQueryUID
 		} else {
 			uid = fmt.Sprintf("user_%d", time.Now().UnixNano())
@@ -656,21 +690,15 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	initialGuestUID := ""
 	if !strings.HasPrefix(uid, "acc_") {
 		initialGuestUID = uid
-	} else if anonQueryUID != "" && !strings.HasPrefix(anonQueryUID, "acc_") {
+	} else if anonQueryUID != "" && (verifyAuthToken(anonQueryUID, anonQueryToken) || verifyAuthToken(anonQueryUID, token)) {
 		initialGuestUID = anonQueryUID
 	}
 
-	activeStore := store
-	activeHub := globalHub
-	activeAngelMgr := globalAngelManager
-	activeDemonMgr := getGlobalDemonManager()
-
-	ctx := context.Background()
 	_ = activeStore.EnsureUser(ctx, uid)
 
 	// Fetch or init user account info
 	account, _ := activeStore.GetAccount(ctx, uid)
-	displayName := "Typist " + uid[:min(len(uid), 4)]
+	displayName := "Typist " + truncateRunes(uid, 4)
 	avatarColor := "#6366f1"
 	if account != nil {
 		displayName = account.DisplayName
@@ -711,9 +739,52 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 
+	setClientVerseStart := func(t time.Time) {
+		if activeHub != nil {
+			activeHub.SetClientVerseStartTime(client, t)
+		} else {
+			client.VerseStartTime = t
+		}
+	}
+	setClientTranslation := func(tr string) {
+		if activeHub != nil {
+			activeHub.SetClientTranslation(client, tr)
+		} else {
+			client.Translation = tr
+		}
+	}
+	setClientStreak := func(s int) {
+		if activeHub != nil {
+			activeHub.SetClientStreak(client, s)
+		} else {
+			client.StreakDays = s
+		}
+	}
+	updateClientAccount := func(newUID, dn, col string) {
+		if activeHub != nil {
+			activeHub.UpdateClientAccount(client, newUID, dn, col)
+		} else {
+			client.UID = newUID
+			client.DisplayName = dn
+			client.AvatarColor = col
+		}
+	}
+	getClientProfile := func() (string, string, int) {
+		if activeHub != nil {
+			return activeHub.GetClientProfile(client)
+		}
+		return client.DisplayName, client.AvatarColor, client.StreakDays
+	}
+	getClientLocation := func() (string, string, int, int) {
+		if activeHub != nil {
+			return activeHub.GetClientLocation(client)
+		}
+		return client.Translation, client.Book, client.Chapter, client.Verse
+	}
+
 	// Send initial state to client
 	initGuestToken := ""
-	if account == nil {
+	if !strings.HasPrefix(uid, "acc_") {
 		initGuestToken = signAuthToken(uid)
 	}
 	_ = conn.WriteJSON(Message{
@@ -724,7 +795,7 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		Translations: availableTransList,
 	})
 
-	if account != nil {
+	if account != nil && strings.HasPrefix(uid, "acc_") {
 		_ = conn.WriteJSON(Message{
 			Type:      "auth_success",
 			Account:   account,
@@ -952,7 +1023,7 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		if !bookProgress.IntroCompleted && !allowTemporaryVerseJump && (getGlobalAdmin() == nil || getGlobalAdmin().GetOptions().MandatoryBookIntro) {
 			currentMode = "intro"
 			runtimeStats.VerseStartTime = time.Now()
-			client.VerseStartTime = runtimeStats.VerseStartTime
+			setClientVerseStart(runtimeStats.VerseStartTime)
 			if activeHub != nil {
 				activeHub.UpdateClientLocation(client, currentTransID, selectedBook, 0, 0)
 			}
@@ -990,7 +1061,8 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			var michaelTrailUpTo int
 			var angelTrailUpTo int
 			if activeAngelMgr != nil {
-				activeAngelMgr.EnsurePlayerGuardian(uid, client.DisplayName, client.AvatarColor, currentTransID, v.BookName, v.Chapter, v.Verse, v.Text)
+				dn, col, _ := getClientProfile()
+				activeAngelMgr.EnsurePlayerGuardian(uid, dn, col, currentTransID, v.BookName, v.Chapter, v.Verse, v.Text)
 				activeComp = activeAngelMgr.GetActiveCompanion(uid)
 				if activeComp != nil && !activeComp.IsGuardian {
 					activeAngelMgr.UpdateCompanionLocation(uid, currentTransID, v.BookName, v.Chapter, v.Verse, v.Text)
@@ -1026,7 +1098,7 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			runtimeStats.VerseStartTime = time.Now()
-			client.VerseStartTime = runtimeStats.VerseStartTime
+			setClientVerseStart(runtimeStats.VerseStartTime)
 			if activeHub != nil {
 				activeHub.UpdateClientLocation(client, currentTransID, v.BookName, v.Chapter, v.Verse)
 			}
@@ -1094,7 +1166,7 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		if !bookProgress.ReviewCompleted {
 			currentMode = "review"
 			runtimeStats.VerseStartTime = time.Now()
-			client.VerseStartTime = runtimeStats.VerseStartTime
+			setClientVerseStart(runtimeStats.VerseStartTime)
 			if activeHub != nil {
 				activeHub.UpdateClientLocation(client, currentTransID, selectedBook, 999, 999)
 			}
@@ -1140,7 +1212,7 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		st, _ := activeStore.GetStreak(ctx, uid)
 		streak = st
 		if st != nil {
-			client.StreakDays = st.CurrentStreak
+			setClientStreak(st.CurrentStreak)
 		}
 		_ = conn.WriteJSON(Message{Type: "streakUpdate", Streak: st})
 		bdg, _ := activeStore.GetBadges(ctx, uid)
@@ -1159,6 +1231,8 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	bookProgressSynced := false
+
 	for {
 		var msg Message
 		if err := conn.conn.ReadJSON(&msg); err != nil {
@@ -1174,15 +1248,17 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			anonToMerge := strings.TrimSpace(msg.AnonUID)
-			if (anonToMerge == "" || strings.HasPrefix(anonToMerge, "acc_")) && initialGuestUID != "" {
+			if anonToMerge != "" && !strings.HasPrefix(anonToMerge, "acc_") {
+				if anonToMerge != initialGuestUID && !verifyAuthToken(anonToMerge, msg.AuthToken) {
+					anonToMerge = ""
+				}
+			} else {
+				anonToMerge = ""
+			}
+			if anonToMerge == "" && initialGuestUID != "" {
 				anonToMerge = initialGuestUID
 			}
-			pwHash, pwErr := hashPassword(msg.Password)
-			if pwErr != nil {
-				_ = conn.WriteJSON(Message{Type: "auth_error", Content: pwErr.Error()})
-				continue
-			}
-			acc, err := activeStore.RegisterAccount(ctx, msg.Username, msg.Email, pwHash, msg.Content, sanitizeHexColor(msg.Color), anonToMerge)
+			acc, err := activeStore.RegisterAccount(ctx, msg.Username, msg.Email, msg.Password, msg.Content, sanitizeHexColor(msg.Color), anonToMerge)
 			if err != nil {
 				_ = conn.WriteJSON(Message{Type: "auth_error", Content: err.Error()})
 				continue
@@ -1190,13 +1266,11 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			if activeAngelMgr != nil && uid != acc.UID {
 				activeAngelMgr.OnUserDisconnect(uid)
 			}
-			uid = acc.UID
-			client.UID = acc.UID
-			client.DisplayName = acc.DisplayName
-			client.AvatarColor = acc.AvatarColor
-			if activeHub != nil {
-				activeHub.UpdateClientIdentity(client, acc.DisplayName, acc.AvatarColor, client.StreakDays)
+			if activeDemonMgr != nil && uid != acc.UID {
+				activeDemonMgr.DismissDemon(uid)
 			}
+			uid = acc.UID
+			updateClientAccount(acc.UID, acc.DisplayName, acc.AvatarColor)
 			_ = conn.WriteJSON(Message{Type: "auth_success", Account: acc, AuthToken: signAuthToken(acc.UID)})
 			syncUserStateAfterAuth()
 
@@ -1206,7 +1280,14 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			anonToMerge := strings.TrimSpace(msg.AnonUID)
-			if (anonToMerge == "" || strings.HasPrefix(anonToMerge, "acc_")) && initialGuestUID != "" {
+			if anonToMerge != "" && !strings.HasPrefix(anonToMerge, "acc_") {
+				if anonToMerge != initialGuestUID && !verifyAuthToken(anonToMerge, msg.AuthToken) {
+					anonToMerge = ""
+				}
+			} else {
+				anonToMerge = ""
+			}
+			if anonToMerge == "" && initialGuestUID != "" {
 				anonToMerge = initialGuestUID
 			}
 			acc, err := activeStore.LoginAccount(ctx, msg.Username, msg.Password, anonToMerge)
@@ -1217,13 +1298,11 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			if activeAngelMgr != nil && uid != acc.UID {
 				activeAngelMgr.OnUserDisconnect(uid)
 			}
-			uid = acc.UID
-			client.UID = acc.UID
-			client.DisplayName = acc.DisplayName
-			client.AvatarColor = acc.AvatarColor
-			if activeHub != nil {
-				activeHub.UpdateClientIdentity(client, acc.DisplayName, acc.AvatarColor, client.StreakDays)
+			if activeDemonMgr != nil && uid != acc.UID {
+				activeDemonMgr.DismissDemon(uid)
 			}
+			uid = acc.UID
+			updateClientAccount(acc.UID, acc.DisplayName, acc.AvatarColor)
 			_ = conn.WriteJSON(Message{Type: "auth_success", Account: acc, AuthToken: signAuthToken(acc.UID)})
 			syncUserStateAfterAuth()
 
@@ -1231,12 +1310,18 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			if !client.allowMsg("profile", 10, time.Minute) {
 				continue
 			}
-			acc, err := activeStore.UpdateProfile(ctx, uid, msg.Content, sanitizeHexColor(msg.Color))
+			newColor := ""
+			if strings.TrimSpace(msg.Color) != "" {
+				newColor = sanitizeHexColor(msg.Color)
+			}
+			acc, err := activeStore.UpdateProfile(ctx, uid, sanitizeDisplayName(msg.Content), newColor)
 			if err == nil {
-				client.DisplayName = acc.DisplayName
-				client.AvatarColor = acc.AvatarColor
+				_, _, curStreak := getClientProfile()
 				if activeHub != nil {
-					activeHub.UpdateClientIdentity(client, acc.DisplayName, acc.AvatarColor, client.StreakDays)
+					activeHub.UpdateClientIdentity(client, acc.DisplayName, acc.AvatarColor, curStreak)
+				} else {
+					client.DisplayName = acc.DisplayName
+					client.AvatarColor = acc.AvatarColor
 				}
 				_ = conn.WriteJSON(Message{Type: "profile_updated", Account: acc})
 			}
@@ -1246,7 +1331,7 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if msg.AnonUID != "" && msg.AnonUID != uid && !strings.HasPrefix(msg.AnonUID, "acc_") {
-				if msg.AnonUID == initialGuestUID || verifyAuthToken(msg.AnonUID, msg.AuthToken) || (activeHub == nil || !activeHub.IsUserConnected(msg.AnonUID)) {
+				if msg.AnonUID == initialGuestUID || verifyAuthToken(msg.AnonUID, msg.AuthToken) {
 					_ = activeStore.MergeUserProgress(ctx, uid, msg.AnonUID)
 					syncUserStateAfterAuth()
 				}
@@ -1266,7 +1351,7 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			activeChallenge = ch
 			currentMode = "challenge"
 			challengeStartTime = time.Now()
-			client.VerseStartTime = challengeStartTime
+			setClientVerseStart(challengeStartTime)
 			if activeHub != nil {
 				activeHub.UpdateClientLocation(client, currentTransID, ch.BookName, ch.Chapter, ch.Verse)
 			}
@@ -1295,8 +1380,9 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			if activeHub != nil {
 				activeHub.UpdateCursor(client, msg.CharIndex, msg.WPM)
 			}
-			if activeAngelMgr != nil && client.Book != "" {
-				if gInfo := activeAngelMgr.AdjustGuardianPaceForPlayer(uid, client.Translation, client.Book, client.Chapter, client.Verse, msg.CharIndex, msg.WPM); gInfo != nil {
+			cTrans, cBook, cCh, cV := getClientLocation()
+			if activeAngelMgr != nil && cBook != "" {
+				if gInfo := activeAngelMgr.AdjustGuardianPaceForPlayer(uid, cTrans, cBook, cCh, cV, msg.CharIndex, msg.WPM); gInfo != nil {
 					_ = conn.WriteJSON(Message{
 						Type:                 "guardian_trainer_update",
 						Angel:                gInfo,
@@ -1306,8 +1392,8 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 					})
 				}
 			}
-			if activeDemonMgr != nil && client.Book != "" {
-				if updated := activeDemonMgr.AdjustWildDemonPaceForPlayer(client.Translation, client.Book, client.Chapter, client.Verse, msg.CharIndex, msg.WPM); updated != nil {
+			if activeDemonMgr != nil && cBook != "" {
+				if updated := activeDemonMgr.AdjustWildDemonPaceForPlayer(cTrans, cBook, cCh, cV, msg.CharIndex, msg.WPM); updated != nil {
 					_ = conn.WriteJSON(Message{
 						Type:      "wild_demon_update",
 						WildDemon: updated,
@@ -1354,8 +1440,14 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			})
 
 		case "toggle_spectator":
-			client.IsSpectator = !client.IsSpectator
-			_ = conn.WriteJSON(Message{Type: "spectator_state", Content: fmt.Sprintf("%v", client.IsSpectator)})
+			var isSpec bool
+			if activeHub != nil {
+				isSpec = activeHub.ToggleClientSpectator(client)
+			} else {
+				client.IsSpectator = !client.IsSpectator
+				isSpec = client.IsSpectator
+			}
+			_ = conn.WriteJSON(Message{Type: "spectator_state", Content: fmt.Sprintf("%v", isSpec)})
 
 		// ---- Verse Comments & Reflection Messages ----
 		case "get_comments":
@@ -1377,6 +1469,10 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			})
 
 		case "add_comment":
+			if adm := getGlobalAdmin(); adm != nil && !adm.GetOptions().CommentsEnabled {
+				_ = conn.WriteJSON(Message{Type: "wrong", Content: "Comments are currently disabled by the administrator."})
+				continue
+			}
 			if !client.allowMsg("comment", 12, time.Minute) {
 				_ = conn.WriteJSON(Message{Type: "wrong", Content: "Comment rate limit reached. Please wait."})
 				continue
@@ -1396,11 +1492,12 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				_ = conn.WriteJSON(Message{Type: "wrong", Content: "Comment must be 1-1200 characters."})
 				continue
 			}
+			dn, col, stDays := getClientProfile()
 			newCmt := VerseComment{
 				UID:         uid,
-				DisplayName: client.DisplayName,
-				AvatarColor: client.AvatarColor,
-				StreakDays:  client.StreakDays,
+				DisplayName: dn,
+				AvatarColor: col,
+				StreakDays:  stDays,
 				Translation: currentTransID,
 				BookName:    bName,
 				Chapter:     chNum,
@@ -1419,12 +1516,23 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			}
 
 		case "react_comment":
-			if msg.CommentID > 0 && msg.Reaction != "" {
-				_ = activeStore.ReactVerseComment(ctx, msg.CommentID, msg.Reaction)
-				_ = conn.WriteJSON(Message{Type: "reaction_ack", CommentID: msg.CommentID, Reaction: msg.Reaction})
+			if !client.allowMsg("react", 30, time.Minute) {
+				continue
+			}
+			allowedReaction := map[string]bool{
+				"amen": true, "heart": true, "pray": true, "fire": true,
+				"grace": true, "star": true, "peace": true, "crown": true,
+			}
+			if msg.CommentID > 0 && allowedReaction[strings.ToLower(strings.TrimSpace(msg.Reaction))] {
+				reactKey := strings.ToLower(strings.TrimSpace(msg.Reaction))
+				_ = activeStore.ReactVerseComment(ctx, msg.CommentID, reactKey)
+				_ = conn.WriteJSON(Message{Type: "reaction_ack", CommentID: msg.CommentID, Reaction: reactKey})
 			}
 
 		case "flag_comment":
+			if !client.allowMsg("flag", 10, time.Minute) {
+				continue
+			}
 			if msg.CommentID > 0 {
 				_ = activeStore.FlagVerseComment(ctx, msg.CommentID)
 				_ = conn.WriteJSON(Message{Type: "flag_ack", CommentID: msg.CommentID})
@@ -1444,6 +1552,10 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			})
 
 		case "chat_message":
+			if adm := getGlobalAdmin(); adm != nil && !adm.GetOptions().ChatEnabled {
+				_ = conn.WriteJSON(Message{Type: "wrong", Content: "Fellowship chat is currently disabled by the administrator."})
+				continue
+			}
 			if !client.allowMsg("chat", 20, time.Minute) {
 				_ = conn.WriteJSON(Message{Type: "wrong", Content: "Chat rate limit reached. Please wait."})
 				continue
@@ -1454,10 +1566,11 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				if chName == "" {
 					chName = "global"
 				}
+				dn, col, _ := getClientProfile()
 				chatMsg := ChatMessage{
 					UID:         uid,
-					DisplayName: client.DisplayName,
-					AvatarColor: client.AvatarColor,
+					DisplayName: dn,
+					AvatarColor: col,
 					Channel:     chName,
 					Content:     text,
 					CreatedAt:   time.Now().UTC(),
@@ -1502,26 +1615,51 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 					def := DefaultCustomizations()
 					existing = &def
 				}
+				// Verify requested cosmetic items against server-computed unlocks
+				totalV, longSt := 0, 0
+				if stNow, _ := activeStore.GetStreak(ctx, uid); stNow != nil {
+					totalV = stNow.TotalVersesTyped
+					longSt = stNow.LongestStreak
+				}
+				topW := cachedTopWPM
+				if an, _ := activeStore.GetUserAnalytics(ctx, uid); an != nil && an.TopWPM > topW {
+					topW = an.TopWPM
+				}
+				booksComp := 0
+				if ap, _ := activeStore.GetAllBookProgress(ctx, uid, currentTransID); ap != nil {
+					for _, bp := range ap {
+						if bp.ReviewCompleted || (bp.TotalVerses > 0 && bp.CurrentVerse >= bp.TotalVerses) {
+							booksComp++
+						}
+					}
+				}
+				unlockList := GetAllCustomizationUnlocks(topW, totalV, longSt, booksComp)
+				isUnlocked := func(cat, val string) bool {
+					for _, u := range unlockList {
+						if u.Category == cat && u.Value == val {
+							return u.Unlocked
+						}
+					}
+					return false
+				}
+
 				in := msg.Sanctuary
-				if in.TextColor != "" {
+				if in.TextColor != "" && isUnlocked("color", in.TextColor) {
 					existing.TextColor = in.TextColor
 				}
-				if in.FontFamily != "" {
+				if in.FontFamily != "" && isUnlocked("font", in.FontFamily) {
 					existing.FontFamily = in.FontFamily
 				}
-				if in.CaretAura != "" {
+				if in.CaretAura != "" && isUnlocked("aura", in.CaretAura) {
 					existing.CaretAura = in.CaretAura
 				}
-				if in.AudioProfile != "" {
+				if in.AudioProfile != "" && isUnlocked("audio", in.AudioProfile) {
 					existing.AudioProfile = in.AudioProfile
 				}
-				if in.CelebrateFx != "" {
+				if in.CelebrateFx != "" && isUnlocked("fx", in.CelebrateFx) {
 					existing.CelebrateFx = in.CelebrateFx
 				}
-				gName := strings.TrimSpace(in.GuardianName)
-				if len(gName) > 40 {
-					gName = gName[:40]
-				}
+				gName := sanitizeDisplayName(in.GuardianName)
 				if gName != "" {
 					existing.GuardianName = gName
 				}
@@ -1674,6 +1812,9 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			}
 
 		case "guardian_sync_tick":
+			if !client.allowMsg("guardian_sync_tick", 20, time.Minute) {
+				continue
+			}
 			letters := clampInt(msg.GuardianSyncedLetters, 0, 500)
 			words := clampInt(msg.GuardianSyncedWords, 0, 120)
 			goldenLetters := clampInt(msg.GoldenTrailLetters, 0, 500)
@@ -1727,9 +1868,9 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 						activeAngelMgr.UpdateCompanionWPM(uid)
 					}
 					peerUID := strings.TrimPrefix(strings.TrimSpace(msg.PeerAngelUID), "angel-guardian-")
-					if msg.PeerAngelInSync && peerUID != "" && peerUID != uid {
+					if msg.PeerAngelInSync && peerUID != "" && peerUID != uid && activeAngelMgr != nil && activeAngelMgr.HasGuardian(peerUID) {
 						_, _, peerLeveled, _ := activeStore.RecordGuardianSyncProgress(ctx, peerUID, max(1, letters/2), max(0, words/2), 0, 0, 0, 0)
-						if peerLeveled && activeAngelMgr != nil {
+						if peerLeveled {
 							activeAngelMgr.UpdateCompanionWPM(peerUID)
 						}
 					}
@@ -1749,7 +1890,14 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			}
 
 		case "interact_angel":
+			if !client.allowMsg("interact_angel", 6, time.Minute) {
+				continue
+			}
 			peerUID := strings.TrimPrefix(strings.TrimSpace(msg.PeerAngelUID), "angel-guardian-")
+			// Verify the target actually has an active Guardian Angel to prevent fake peerUID farming & DB pollution
+			if peerUID != "" && (activeAngelMgr == nil || !activeAngelMgr.HasGuardian(peerUID)) {
+				continue
+			}
 			cooldownKey := peerUID
 			if cooldownKey == "" {
 				cooldownKey = "_default_"
@@ -1757,6 +1905,13 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			nowInteract := time.Now()
 			if lastT, ok := lastAngelInteract[cooldownKey]; ok && nowInteract.Sub(lastT) < 10*time.Second {
 				continue
+			}
+			if len(lastAngelInteract) >= 64 {
+				for k, t := range lastAngelInteract {
+					if nowInteract.Sub(t) >= 10*time.Second {
+						delete(lastAngelInteract, k)
+					}
+				}
 			}
 			lastAngelInteract[cooldownKey] = nowInteract
 			peerName := "a Fellowship Guardian Angel"
@@ -1791,9 +1946,10 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 					activeAngelMgr.RecordOfflineGuardianBlessing(peerUID, 10)
 				}
 				if activeHub != nil {
+					dn, _, _ := getClientProfile()
 					activeHub.SendToUID(peerUID, Message{
 						Type:             "guardian_sync_update",
-						Content:          fmt.Sprintf("🕊️ %s harmonized with your Guardian Angel! (+10 Guardian XP)", client.DisplayName),
+						Content:          fmt.Sprintf("🕊️ %s harmonized with your Guardian Angel! (+10 Guardian XP)", dn),
 						Sanctuary:        peerSanct,
 						GuardianXPGained: 10,
 					})
@@ -1845,6 +2001,25 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				allowTemporaryVerseJump = true
 				currentMode = "verse"
 				sendCurrentVerse()
+			}
+
+		case "watch_global_angel":
+			if activeAngelMgr != nil {
+				if gl := activeAngelMgr.GetGlobalAngelStatus(); gl != nil && gl.BookName != "" {
+					if ensureBookLoaded(gl.BookName) {
+						foundIdx := 0
+						for i, v := range bookVerses {
+							if v.Chapter == gl.Chapter && v.Verse == gl.Verse {
+								foundIdx = i
+								break
+							}
+						}
+						activeVerseIdx = foundIdx
+						allowTemporaryVerseJump = true
+						currentMode = "verse"
+						sendCurrentVerse()
+					}
+				}
 			}
 
 		// ---- Demonic Adversary Messages ----
@@ -1936,7 +2111,7 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				transChanged := currentTransID != demon.Translation
 				currentTransID = demon.Translation
 				transData = td
-				client.Translation = currentTransID
+				setClientTranslation(currentTransID)
 				if transChanged {
 					_ = conn.WriteJSON(Message{
 						Type:         "translations",
@@ -1972,24 +2147,30 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			if activeDemonMgr == nil {
 				continue
 			}
-			demonID := msg.DemonID
-			damage := msg.Damage
-			if damage <= 0 {
-				damage = 1
+			if !client.allowMsg("wild_demon_strike", 45, time.Minute) {
+				continue
 			}
+			demonID := msg.DemonID
+			curDemon := activeDemonMgr.GetWildDemon(demonID)
+			if curDemon == nil {
+				continue
+			}
+			// Bound client-reported damage and stack counts to prevent 1-hit exploits
+			damage := clampInt(msg.Damage, 1, 20)
+			safeStacks := clampInt(msg.SyncStacks, 0, 60)
 			if msg.CapitalizedLetters > 0 {
-				capCount := clampInt(msg.CapitalizedLetters, 1, 20)
+				capCount := clampInt(msg.CapitalizedLetters, 1, 10)
 				damage += capCount * 3
 				damage = max(damage+2, int(float64(damage)*1.50))
 			}
 			if msg.PurifiedLetters > 0 {
-				damage += max(1, (msg.PurifiedLetters+1)/2)
+				damage += max(1, (clampInt(msg.PurifiedLetters, 1, 20)+1)/2)
 			}
 			if msg.GoldenTrailLetters > 0 {
 				damage = max(damage+1, int(float64(damage)*1.20))
 			}
-			if msg.SyncStacks > 0 {
-				damage = CalculateSyncStackDamage(damage, msg.SyncStacks)
+			if safeStacks > 0 {
+				damage = CalculateSyncStackDamage(damage, safeStacks)
 			}
 			if msg.GuardianInSync {
 				damage = max(damage+1, int(float64(damage)*1.15))
@@ -2006,13 +2187,20 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			if msg.MichaelTrailActive {
 				damage *= 2
 			}
-			if curDemon := activeDemonMgr.GetWildDemon(demonID); curDemon != nil && curDemon.ChallengeType == "precision_check" && msg.MistakesCount == 0 && (msg.SyncStacks > 0 || msg.GuardianInSync) {
+			if curDemon.ChallengeType == "precision_check" && msg.MistakesCount == 0 && (safeStacks > 0 || msg.GuardianInSync) {
 				damage = max(damage+2, int(float64(damage)*1.50))
+			}
+			if damage > 350 {
+				damage = 350
 			}
 			updated, defeated := activeDemonMgr.ApplyWildDemonDamage(demonID, damage)
 			if updated != nil {
 				if defeated {
 					newSettings, leveledUp, _ := activeStore.RecordWildDemonDefeat(ctx, uid, updated.Rank, updated.Level)
+					if newSettings == nil {
+						def := DefaultCustomizations()
+						newSettings = &def
+					}
 					if activeHub != nil {
 						activeHub.BroadcastWildDemonsList(activeDemonMgr.GetWildDemons())
 					}
@@ -2045,14 +2233,17 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			if activeDemonMgr == nil {
 				continue
 			}
+			if !client.allowMsg("wild_demon_rebuke", 12, time.Minute) {
+				continue
+			}
 			demonID := msg.DemonID
-			rebukeDmg := msg.Damage
+			rebukeDmg := clampInt(msg.Damage, 0, 80)
 			if rebukeDmg <= 0 {
 				gPower := 10
 				if customs, _ := activeStore.GetCustomizations(ctx, uid); customs != nil && customs.GuardianPower > 0 {
 					gPower = customs.GuardianPower
 				}
-				rebukeDmg = max(12, gPower+8)
+				rebukeDmg = clampInt(max(12, gPower+8), 12, 80)
 			}
 			if msg.MichaelTrailActive {
 				rebukeDmg *= 2
@@ -2065,6 +2256,10 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				}
 				if defeated {
 					newSettings, defLeveled, _ := activeStore.RecordWildDemonDefeat(ctx, uid, updated.Rank, updated.Level)
+					if newSettings == nil {
+						def := DefaultCustomizations()
+						newSettings = &def
+					}
 					if activeHub != nil {
 						activeHub.BroadcastWildDemonsList(activeDemonMgr.GetWildDemons())
 					}
@@ -2105,7 +2300,15 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			if activeDemonMgr == nil {
 				continue
 			}
+			if !client.allowMsg("demon_backlash", 20, time.Minute) {
+				continue
+			}
 			demonID := msg.DemonID
+			cTrans, cBook, cCh, cV := getClientLocation()
+			targetDemon := activeDemonMgr.GetWildDemon(demonID)
+			if targetDemon == nil || targetDemon.BookName != cBook || targetDemon.Chapter != cCh || targetDemon.Verse != cV || (targetDemon.Translation != "" && targetDemon.Translation != cTrans) {
+				continue
+			}
 			enraged := activeDemonMgr.EnrageWildDemonOnMistake(demonID)
 			if enraged != nil {
 				_ = conn.WriteJSON(Message{
@@ -2148,7 +2351,7 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				activeBossRaid = b
 				challengeStartTime = time.Now()
 				runtimeStats.VerseStartTime = challengeStartTime
-				client.VerseStartTime = challengeStartTime
+				setClientVerseStart(challengeStartTime)
 				guide, _ := getBookGuide(currentTransID, b.BookName)
 				_ = conn.WriteJSON(Message{
 					Type:     "boss_raid_verse",
@@ -2166,19 +2369,28 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 						})
 					}
 				} else {
+					// Send Big Mike's boss profile without hijacking Global Big Mike from the rest of the server for free
 					if activeAngelMgr != nil {
-						ang := activeAngelMgr.SummonCompanionWithLevel(uid, "michael", b.Level, b.Translation, b.BookName, b.Chapter, b.Verse, b.Text)
-						_ = conn.WriteJSON(Message{
-							Type:  "angel_summoned",
-							Angel: ang,
-						})
+						if gl := activeAngelMgr.GetGlobalAngelStatus(); gl != nil {
+							_ = conn.WriteJSON(Message{
+								Type:  "angel_summoned",
+								Angel: gl,
+							})
+						}
 					}
 				}
 			}
 
 		// ---- Offline Progress Sync ----
 		case "sync_offline_progress":
-			for _, item := range msg.SyncItems {
+			if !client.allowMsg("sync_offline", 5, time.Minute) {
+				continue
+			}
+			items := msg.SyncItems
+			if len(items) > 100 {
+				items = items[:100]
+			}
+			for _, item := range items {
 				if item.BookName != "" && item.Verse > 0 {
 					totalVerses := 100
 					bookVerseNum := item.Verse
@@ -2210,7 +2422,12 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 						bp.CorrectEntries++
 						_ = activeStore.UpdateBookProgress(ctx, uid, item.Translation, item.BookName, bp)
 						safeWPM := clampInt(item.WPM, 1, 250)
-						safeDur := max(0.5, item.Duration)
+						safeDur := item.Duration
+						if math.IsNaN(safeDur) || math.IsInf(safeDur, 0) || safeDur < 0.5 {
+							safeDur = 0.5
+						} else if safeDur > 3600 {
+							safeDur = 3600
+						}
 						_ = activeStore.RecordTypingSession(ctx, uid, item.Translation, item.BookName, verseChars, verseChars, safeWPM, safeDur)
 						_, _ = activeStore.RecordVerseCompleted(ctx, uid, verseChars, safeDur)
 					}
@@ -2230,7 +2447,7 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			if td, ok := translations[newTrans]; ok {
 				currentTransID = newTrans
 				transData = td
-				client.Translation = newTrans
+				setClientTranslation(newTrans)
 
 				totalsMap := make(map[string]int, len(transData.VersesByBook))
 				for b, vList := range transData.VersesByBook {
@@ -2248,18 +2465,27 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 				if selectedBook != "" {
 					bookVerses = transData.VersesByBook[selectedBook]
-					bookProgress, _ = activeStore.GetBookProgress(ctx, uid, currentTransID, selectedBook, len(bookVerses))
-					activeVerseIdx = bookProgress.CurrentVerse
-					sendCurrentVerse()
+					if bp, err := activeStore.GetBookProgress(ctx, uid, currentTransID, selectedBook, len(bookVerses)); err == nil && bp != nil {
+						bookProgress = bp
+						activeVerseIdx = bookProgress.CurrentVerse
+						sendCurrentVerse()
+					}
 				}
 			}
 
 		case "select_book":
-			bookName := msg.Content
-			// Reconcile any locally cached book progress sent by the client so refreshing never resets progress
-			if len(msg.BookProgressSync) > 0 {
+			bookName := strings.TrimSpace(msg.Content)
+			if bookName == "" {
+				bookName = strings.TrimSpace(msg.Book)
+			}
+			allowTemporaryVerseJump = false
+			// Reconcile locally cached book progress once per connection with strict delta bounds (prevents 31k-iteration DoS & full-Bible spoofing)
+			if len(msg.BookProgressSync) > 0 && !bookProgressSynced {
+				bookProgressSynced = true
+				const maxVerseSyncDelta = 250
 				anySynced := false
 				totalSyncedVerses := 0
+				remainingDeltaBudget := maxVerseSyncDelta
 				for bKey, localBP := range msg.BookProgressSync {
 					vList, ok := transData.VersesByBook[bKey]
 					if !ok || len(vList) == 0 {
@@ -2270,8 +2496,13 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 						continue
 					}
 					changed := false
-					if localBP.CurrentVerse > srvBP.CurrentVerse && localBP.CurrentVerse <= len(vList) {
-						srvBP.CurrentVerse = localBP.CurrentVerse
+					if localBP.CurrentVerse > srvBP.CurrentVerse && localBP.CurrentVerse <= len(vList) && remainingDeltaBudget > 0 {
+						delta := localBP.CurrentVerse - srvBP.CurrentVerse
+						if delta > remainingDeltaBudget {
+							delta = remainingDeltaBudget
+						}
+						srvBP.CurrentVerse += delta
+						remainingDeltaBudget -= delta
 						srvBP.IntroCompleted = true
 						changed = true
 					}
@@ -2283,7 +2514,7 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 						srvBP.ReviewCompleted = true
 						changed = true
 					}
-					if localBP.CorrectEntries > srvBP.CorrectEntries {
+					if localBP.CorrectEntries > srvBP.CorrectEntries && localBP.CorrectEntries <= srvBP.CurrentVerse {
 						srvBP.CorrectEntries = localBP.CorrectEntries
 						changed = true
 					}
@@ -2303,9 +2534,13 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 						curVerses = streak.TotalVersesTyped
 					}
 					if totalSyncedVerses > curVerses {
-						diff := totalSyncedVerses - curVerses
-						for i := 0; i < diff; i++ {
-							streak, _ = activeStore.RecordVerseCompleted(ctx, uid, 100, 4.0)
+						target := totalSyncedVerses
+						if target-curVerses > maxVerseSyncDelta {
+							target = curVerses + maxVerseSyncDelta
+						}
+						if updatedSt, err := activeStore.ReconcileSyncedVerses(ctx, uid, target); err == nil && updatedSt != nil {
+							streak = updatedSt
+							setClientStreak(streak.CurrentStreak)
 						}
 						_ = conn.WriteJSON(Message{Type: "streakUpdate", Streak: streak})
 						sendSanctuaryState(nil)
@@ -2325,7 +2560,7 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				StartTime:      time.Now(),
 				VerseStartTime: time.Now(),
 			}
-			client.VerseStartTime = runtimeStats.VerseStartTime
+			setClientVerseStart(runtimeStats.VerseStartTime)
 			activeVerseIdx = bookProgress.CurrentVerse
 			if msg.Number > 0 {
 				reqIdx := msg.Number - 1
@@ -2377,7 +2612,7 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			}
 			currentMode = "intro"
 			runtimeStats.VerseStartTime = time.Now()
-			client.VerseStartTime = runtimeStats.VerseStartTime
+			setClientVerseStart(runtimeStats.VerseStartTime)
 			if activeHub != nil {
 				activeHub.UpdateClientLocation(client, currentTransID, selectedBook, 0, 0)
 			}
@@ -2414,7 +2649,7 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 			currentMode = "review"
 			runtimeStats.VerseStartTime = time.Now()
-			client.VerseStartTime = runtimeStats.VerseStartTime
+			setClientVerseStart(runtimeStats.VerseStartTime)
 			if activeHub != nil {
 				activeHub.UpdateClientLocation(client, currentTransID, selectedBook, 999, 999)
 			}
@@ -2440,7 +2675,7 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 					currentMode = "favorite"
 					guide, _ := getBookGuide(f.Translation, f.BookName)
 					runtimeStats.VerseStartTime = time.Now()
-					client.VerseStartTime = runtimeStats.VerseStartTime
+					setClientVerseStart(runtimeStats.VerseStartTime)
 					if activeHub != nil {
 						activeHub.UpdateClientLocation(client, f.Translation, f.BookName, f.Chapter, f.Verse)
 					}
@@ -2610,7 +2845,8 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			}
 			verifiedDuration, instantWPM, _ := verifySubmissionTiming(startTime, msg.Duration, targetText, msg.WPM)
 
-			if matchesPassageText(userInput, targetText) || (msg.VoiceMode && matchesSpokenPassage(userInput, targetText)) {
+			voiceAllowed := getGlobalAdmin() == nil || getGlobalAdmin().GetOptions().VoiceModeEnabled
+			if matchesPassageText(userInput, targetText) || (msg.VoiceMode && voiceAllowed && matchesSpokenPassage(userInput, targetText)) {
 				inputLen := runeLen(targetText)
 				runtimeStats.CorrectChars += inputLen
 				runtimeStats.CharsTyped += inputLen
@@ -2631,7 +2867,7 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				updatedStreak, _ := activeStore.RecordVerseCompleted(ctx, uid, inputLen, verifiedDuration)
 				streak = updatedStreak
 				if streak != nil {
-					client.StreakDays = streak.CurrentStreak
+					setClientStreak(streak.CurrentStreak)
 				}
 
 				// Record detailed session for analytics
@@ -2651,11 +2887,12 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 					uComps, gComps, _ = activeStore.RecordVerseCompletion(ctx, uid, currentTransID, activeChallenge.BookName, activeChallenge.Chapter, activeChallenge.Verse)
 
 					// Save Daily Race result
+					dn, col, _ := getClientProfile()
 					_ = activeStore.SaveRaceResult(ctx, RaceResult{
 						Date:        activeChallenge.Date,
 						UID:         uid,
-						DisplayName: client.DisplayName,
-						AvatarColor: client.AvatarColor,
+						DisplayName: dn,
+						AvatarColor: col,
 						WPM:         instantWPM,
 						Duration:    verifiedDuration,
 						Accuracy:    100,
@@ -2712,20 +2949,23 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 						critMultiplier = 1.5 // Critical Strike
 					}
 					damage = int(float64(damage) * critMultiplier)
-					if capCnt := countUppercaseRunes(targetText); capCnt > 0 {
-						damage += min(50, capCnt*2)
+					if !msg.VoiceMode {
+						if capCnt := countUppercaseRunes(targetText); capCnt > 0 {
+							damage += min(50, capCnt*2)
+						}
 					}
 					if activeBossRaid.IsDemonBoss && msg.SyncStacks > 0 {
 						damage = CalculateSyncStackDamage(damage, msg.SyncStacks)
 					}
 
-					updatedBoss, _ := activeStore.RecordBossStrike(ctx, uid, client.DisplayName, client.AvatarColor, instantWPM, damage)
+					dn, col, _ := getClientProfile()
+					updatedBoss, _ := activeStore.RecordBossStrike(ctx, uid, dn, col, instantWPM, damage)
 					if updatedBoss != nil {
 						activeBossRaid = updatedBoss
 						strikeHit := &BossConqueror{
 							UID:         uid,
-							DisplayName: client.DisplayName,
-							AvatarColor: client.AvatarColor,
+							DisplayName: dn,
+							AvatarColor: col,
 							WPM:         instantWPM,
 							Damage:      damage,
 							Timestamp:   time.Now().UTC(),
@@ -2896,9 +3136,11 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 						}
 					}
 					if msg.BurstDamage > 0 {
-						customBaseBurst = msg.BurstDamage
-						if customs != nil && customs.PassageBurstDamage != msg.BurstDamage {
-							customs.PassageBurstDamage = msg.BurstDamage
+						bal := GetDemonSyncBalance()
+						clampedBurst := clampInt(msg.BurstDamage, bal.MinPassageBurstDamage, bal.MaxPassageBurstDamage)
+						customBaseBurst = clampedBurst
+						if customs != nil && customs.PassageBurstDamage != clampedBurst {
+							customs.PassageBurstDamage = clampedBurst
 							_ = activeStore.SaveCustomizations(ctx, uid, *customs)
 						}
 					}
@@ -2940,6 +3182,10 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 					if updatedDemon != nil {
 						if defeated {
 							newSettings, leveledUp, _ := activeStore.RecordWildDemonDefeat(ctx, uid, updatedDemon.Rank, updatedDemon.Level)
+							if newSettings == nil {
+								def := DefaultCustomizations()
+								newSettings = &def
+							}
 							if activeHub != nil {
 								activeHub.BroadcastWildDemonsList(activeDemonMgr.GetWildDemons())
 							}
@@ -3017,7 +3263,7 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				}
 				if currentMode == "verse" || currentMode == "favorite" {
 					versesCompletedForGuardian = 1
-				} else if currentMode == "review" {
+				} else if currentMode == "review" && !wasReviewCompleted {
 					booksCompletedForGuardian = 1
 					if tokensPerBook > 0 {
 						lengthScaled := len(bookVerses) / 250
@@ -3028,16 +3274,18 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 					tokensEarned += 1
 				}
 				bonusGuardianXP := 0
-				capLettersSync := clampInt(msg.CapitalizedLetters, 0, inputLen)
-				if capLettersSync <= 0 && (msg.GuardianInSync || msg.PeerAngelInSync) {
-					capLettersSync = countUppercaseRunes(targetText)
-				}
-				if capLettersSync > 0 {
-					capXP := capLettersSync * 2
-					if msg.MichaelTrailActive {
-						capXP *= 2
+				if !msg.VoiceMode {
+					capLettersSync := clampInt(msg.CapitalizedLetters, 0, inputLen)
+					if capLettersSync <= 0 && (msg.GuardianInSync || msg.PeerAngelInSync) {
+						capLettersSync = countUppercaseRunes(targetText)
 					}
-					bonusGuardianXP += capXP
+					if capLettersSync > 0 {
+						capXP := capLettersSync * 2
+						if msg.MichaelTrailActive {
+							capXP *= 2
+						}
+						bonusGuardianXP += capXP
+					}
 				}
 				if msg.PurifiedLetters > 0 {
 					bonusGuardianXP += clampInt(msg.PurifiedLetters, 0, inputLen)
@@ -3103,8 +3351,16 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				topWPM := max(prevTopWPM, instantWPM)
 				oldBooksComp := 0
 				newBooksComp := 0
-				if currentMode == "review" && !wasReviewCompleted && bookProgress != nil && bookProgress.ReviewCompleted {
-					newBooksComp = 1
+				if ap, _ := activeStore.GetAllBookProgress(ctx, uid, currentTransID); ap != nil {
+					for _, bp := range ap {
+						if bp.ReviewCompleted || (bp.TotalVerses > 0 && bp.CurrentVerse >= bp.TotalVerses) {
+							newBooksComp++
+						}
+					}
+				}
+				oldBooksComp = newBooksComp
+				if currentMode == "review" && !wasReviewCompleted && bookProgress != nil && bookProgress.ReviewCompleted && oldBooksComp > 0 {
+					oldBooksComp--
 				}
 				newUnlocks := FindNewlyUnlockedCustomizations(prevTopWPM, topWPM, prevVerses, totVerses, prevLongStreak, longStreak, oldBooksComp, newBooksComp)
 				for _, unl := range newUnlocks {
@@ -3254,9 +3510,9 @@ func main() {
 		log.Println("Database initialized")
 	}
 
-	globalAngelManager = newAngelManager(store, globalHub)
-	globalAngelManager.StartGlobalAngel("michael")
-	globalAngelManager.SeedExistingUserGuardians()
+	setGlobalAngelManager(newAngelManager(store, globalHub))
+	getGlobalAngelManager().StartGlobalAngel("michael")
+	getGlobalAngelManager().SeedExistingUserGuardians()
 
 	dm := newDemonManager(store, globalHub)
 	setGlobalDemonManager(dm)
@@ -3270,6 +3526,7 @@ func main() {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self' ws: wss:; base-uri 'self'; frame-ancestors 'self'")
 		fileServer.ServeHTTP(w, r)
 	})
 	http.HandleFunc("/ws", handleWebSocket)
@@ -3282,6 +3539,34 @@ func main() {
 	if port == "" {
 		port = "8080"
 	}
+	srv := &http.Server{
+		Addr:              ":" + port,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	stopCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+
+	go func() {
+		<-stopCtx.Done()
+		log.Println("Shutdown signal received; draining HTTP server and flushing stores...")
+		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+		if am := getGlobalAngelManager(); am != nil {
+			am.StopGlobalAngel()
+		}
+		if d := getGlobalDemonManager(); d != nil {
+			d.Stop()
+		}
+		if globalHub != nil {
+			globalHub.Stop()
+		}
+	}()
+
 	log.Printf("Server starting on port %s", port)
-	log.Fatal(http.ListenAndServe(":"+port, nil))
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatalf("Server error: %v", err)
+	}
 }

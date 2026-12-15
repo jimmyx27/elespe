@@ -40,6 +40,7 @@ type postgresStore struct {
 	pool *pgxpool.Pool
 
 	mu                    sync.RWMutex
+	flushMu               sync.Mutex
 	knownUsers            map[string]bool
 	sanctuaryCache        map[string]SanctuarySettings
 	dirtySanctuary        map[string]SanctuarySettings
@@ -117,8 +118,26 @@ func (s *postgresStore) Close() {
 	})
 }
 
+const pgCacheMaxEntries = 5000
+
+func evictIfFull[K comparable, V any](m map[K]V) {
+	if len(m) >= pgCacheMaxEntries {
+		target := len(m) / 5
+		for k := range m {
+			delete(m, k)
+			target--
+			if target <= 0 {
+				break
+			}
+		}
+	}
+}
+
 // Flush persists all buffered in-memory progress, streaks, sanctuary settings, and verse completion deltas to Supabase/PostgreSQL.
 func (s *postgresStore) Flush(ctx context.Context) {
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+
 	s.mu.Lock()
 	if len(s.dirtySanctuary) == 0 && len(s.dirtyStreaks) == 0 && len(s.dirtyBookProg) == 0 && len(s.dirtyUserVerseComps) == 0 && len(s.dirtyGlobalVerseComps) == 0 {
 		s.mu.Unlock()
@@ -141,13 +160,16 @@ func (s *postgresStore) Flush(ctx context.Context) {
 	s.dirtyGlobalVerseComps = make(map[string]dirtyVerseCompItem)
 	s.mu.Unlock()
 
+	failedSanct := make(map[string]SanctuarySettings)
 	for uid, settings := range sanctBatch {
 		if err := s.flushSanctuaryRow(ctx, uid, settings); err != nil {
 			log.Printf("Write-behind sanctuary flush error for %s: %v", uid, err)
+			failedSanct[uid] = settings
 		}
 	}
 
-	for _, streak := range streakBatch {
+	failedStreaks := make(map[string]UserStreak)
+	for uid, streak := range streakBatch {
 		_ = s.EnsureUser(ctx, streak.UID)
 		_, err := s.pool.Exec(ctx, `
 			INSERT INTO user_streaks (uid, current_streak, longest_streak, last_active_date, today_verses_count, total_verses_typed, total_chars_typed, total_seconds, updated_at)
@@ -164,10 +186,12 @@ func (s *postgresStore) Flush(ctx context.Context) {
 		`, streak.UID, streak.CurrentStreak, streak.LongestStreak, streak.LastActiveDate, streak.TodayVersesCount, streak.TotalVersesTyped, streak.TotalCharsTyped, streak.TotalSeconds)
 		if err != nil {
 			log.Printf("Write-behind streak flush error for %s: %v", streak.UID, err)
+			failedStreaks[uid] = streak
 		}
 	}
 
-	for _, item := range bpBatch {
+	failedBP := make(map[string]dirtyBookProgItem)
+	for k, item := range bpBatch {
 		_ = s.EnsureUser(ctx, item.uid)
 		totalV := item.bp.TotalVerses
 		if totalV <= 0 {
@@ -187,34 +211,82 @@ func (s *postgresStore) Flush(ctx context.Context) {
 		`, item.uid, item.translation, item.bookName, item.bp.CurrentVerse, totalV, item.bp.CorrectEntries, item.bp.Mistakes, item.bp.IntroCompleted, item.bp.ReviewCompleted, item.bp.CompletedAt)
 		if err != nil {
 			log.Printf("Write-behind book_progress flush error for %s/%s: %v", item.uid, item.bookName, err)
+			failedBP[k] = item
 		}
 	}
 
-	for _, item := range gCompBatch {
+	failedGComp := make(map[string]dirtyVerseCompItem)
+	for k, item := range gCompBatch {
 		if item.delta <= 0 {
 			continue
 		}
-		_, _ = s.pool.Exec(ctx, `
+		if _, err := s.pool.Exec(ctx, `
 			INSERT INTO global_verse_completions (translation, book_name, chapter, verse, times_completed, last_completed_at)
 			VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP)
 			ON CONFLICT (translation, book_name, chapter, verse) DO UPDATE SET
 				times_completed = global_verse_completions.times_completed + $5,
 				last_completed_at = CURRENT_TIMESTAMP
-		`, item.translation, item.bookName, item.chapter, item.verse, item.delta)
+		`, item.translation, item.bookName, item.chapter, item.verse, item.delta); err != nil {
+			log.Printf("Write-behind global_verse_completions flush error for %s: %v", k, err)
+			failedGComp[k] = item
+		}
 	}
 
-	for _, item := range uCompBatch {
+	failedUComp := make(map[string]dirtyVerseCompItem)
+	for k, item := range uCompBatch {
 		if item.delta <= 0 || item.uid == "" || strings.HasPrefix(item.uid, "angel-") {
 			continue
 		}
 		_ = s.EnsureUser(ctx, item.uid)
-		_, _ = s.pool.Exec(ctx, `
+		if _, err := s.pool.Exec(ctx, `
 			INSERT INTO verse_completions (uid, translation, book_name, chapter, verse, times_completed, last_completed_at)
 			VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP)
 			ON CONFLICT (uid, translation, book_name, chapter, verse) DO UPDATE SET
 				times_completed = verse_completions.times_completed + $6,
 				last_completed_at = CURRENT_TIMESTAMP
-		`, item.uid, item.translation, item.bookName, item.chapter, item.verse, item.delta)
+		`, item.uid, item.translation, item.bookName, item.chapter, item.verse, item.delta); err != nil {
+			log.Printf("Write-behind verse_completions flush error for %s: %v", k, err)
+			failedUComp[k] = item
+		}
+	}
+
+	// Re-queue failed items without overwriting newer writes that arrived during flush
+	if len(failedSanct) > 0 || len(failedStreaks) > 0 || len(failedBP) > 0 || len(failedGComp) > 0 || len(failedUComp) > 0 {
+		s.mu.Lock()
+		for k, v := range failedSanct {
+			if _, newer := s.dirtySanctuary[k]; !newer {
+				s.dirtySanctuary[k] = v
+			}
+		}
+		for k, v := range failedStreaks {
+			if _, newer := s.dirtyStreaks[k]; !newer {
+				s.dirtyStreaks[k] = v
+			}
+		}
+		for k, v := range failedBP {
+			if _, newer := s.dirtyBookProg[k]; !newer {
+				s.dirtyBookProg[k] = v
+			}
+		}
+		for k, v := range failedGComp {
+			cur := s.dirtyGlobalVerseComps[k]
+			if cur.delta == 0 {
+				s.dirtyGlobalVerseComps[k] = v
+			} else {
+				cur.delta += v.delta
+				s.dirtyGlobalVerseComps[k] = cur
+			}
+		}
+		for k, v := range failedUComp {
+			cur := s.dirtyUserVerseComps[k]
+			if cur.delta == 0 {
+				s.dirtyUserVerseComps[k] = v
+			} else {
+				cur.delta += v.delta
+				s.dirtyUserVerseComps[k] = cur
+			}
+		}
+		s.mu.Unlock()
 	}
 }
 
@@ -485,6 +557,64 @@ func (s *postgresStore) initDB(ctx context.Context) error {
 	return err
 }
 
+func (s *postgresStore) UserExists(ctx context.Context, uid string) bool {
+	if uid == "" {
+		return false
+	}
+	s.mu.RLock()
+	if s.knownUsers[uid] {
+		s.mu.RUnlock()
+		return true
+	}
+	s.mu.RUnlock()
+	var exists bool
+	if err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE uid = $1)`, uid).Scan(&exists); err == nil && exists {
+		s.mu.Lock()
+		s.knownUsers[uid] = true
+		s.mu.Unlock()
+		return true
+	}
+	return false
+}
+
+func (s *postgresStore) ReconcileSyncedVerses(ctx context.Context, uid string, targetTotalVerses int) (*UserStreak, error) {
+	st, err := s.GetStreak(ctx, uid)
+	if err != nil {
+		return nil, err
+	}
+	today := time.Now().UTC().Format("2006-01-02")
+	if targetTotalVerses > st.TotalVersesTyped {
+		diff := targetTotalVerses - st.TotalVersesTyped
+		st.TotalVersesTyped = targetTotalVerses
+		st.TotalCharsTyped += diff * 100
+		st.TotalSeconds += diff * 4
+		if st.LastActiveDate != today {
+			st.LastActiveDate = today
+			st.TodayVersesCount = diff
+			if st.CurrentStreak == 0 {
+				st.CurrentStreak = 1
+			}
+			if st.CurrentStreak > st.LongestStreak {
+				st.LongestStreak = st.CurrentStreak
+			}
+		} else {
+			st.TodayVersesCount += diff
+			if st.CurrentStreak == 0 {
+				st.CurrentStreak = 1
+				if st.LongestStreak < 1 {
+					st.LongestStreak = 1
+				}
+			}
+		}
+		s.mu.Lock()
+		s.streakCache[uid] = *st
+		s.dirtyStreaks[uid] = *st
+		s.mu.Unlock()
+	}
+	cp := *st
+	return &cp, nil
+}
+
 func (s *postgresStore) EnsureUser(ctx context.Context, uid string) error {
 	if uid == "" {
 		return nil
@@ -503,6 +633,7 @@ func (s *postgresStore) EnsureUser(ctx context.Context, uid string) error {
 	`, uid)
 	if err == nil {
 		s.mu.Lock()
+		evictIfFull(s.knownUsers)
 		s.knownUsers[uid] = true
 		s.mu.Unlock()
 	}
@@ -891,6 +1022,12 @@ func (s *postgresStore) RecordVerseCompleted(ctx context.Context, uid string, ch
 
 	if streak.LastActiveDate == today {
 		streak.TodayVersesCount++
+		if streak.CurrentStreak == 0 {
+			streak.CurrentStreak = 1
+			if streak.LongestStreak < 1 {
+				streak.LongestStreak = 1
+			}
+		}
 	} else if streak.LastActiveDate == yesterday {
 		streak.CurrentStreak++
 		streak.TodayVersesCount = 1
@@ -1049,9 +1186,9 @@ func (s *postgresStore) LoginAccount(ctx context.Context, usernameOrEmail, passw
 	key := strings.TrimSpace(usernameOrEmail)
 
 	err := s.pool.QueryRow(ctx, `
-		SELECT uid, username, email, password_hash, display_name, avatar_color, created_at, last_active
+		SELECT uid, username, COALESCE(email, ''), password_hash, display_name, avatar_color, created_at, last_active
 		FROM user_accounts
-		WHERE LOWER(username) = LOWER($1) OR (email <> '' AND LOWER(email) = LOWER($1))
+		WHERE LOWER(username) = LOWER($1) OR (COALESCE(email, '') <> '' AND LOWER(email) = LOWER($1))
 		LIMIT 1
 	`, key).Scan(&acc.UID, &acc.Username, &acc.Email, &storedHash, &acc.DisplayName, &acc.AvatarColor, &acc.CreatedAt, &acc.LastActive)
 
@@ -1096,13 +1233,14 @@ func (s *postgresStore) GetAccount(ctx context.Context, uid string) (*UserAccoun
 
 	var acc UserAccount
 	err := s.pool.QueryRow(ctx, `
-		SELECT uid, username, email, display_name, avatar_color, created_at, last_active
+		SELECT uid, username, COALESCE(email, ''), display_name, avatar_color, created_at, last_active
 		FROM user_accounts
 		WHERE uid = $1
 	`, uid).Scan(&acc.UID, &acc.Username, &acc.Email, &acc.DisplayName, &acc.AvatarColor, &acc.CreatedAt, &acc.LastActive)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			s.mu.Lock()
+			evictIfFull(s.accountCache)
 			s.accountCache[uid] = nil
 			s.mu.Unlock()
 		}
@@ -1110,6 +1248,7 @@ func (s *postgresStore) GetAccount(ctx context.Context, uid string) (*UserAccoun
 	}
 
 	s.mu.Lock()
+	evictIfFull(s.accountCache)
 	cp := acc
 	s.accountCache[uid] = &cp
 	s.mu.Unlock()
@@ -1118,6 +1257,7 @@ func (s *postgresStore) GetAccount(ctx context.Context, uid string) (*UserAccoun
 
 func (s *postgresStore) UpdateProfile(ctx context.Context, uid, displayName, avatarColor string) (*UserAccount, error) {
 	_ = s.EnsureUser(ctx, uid)
+	displayName = sanitizeDisplayName(displayName)
 	var acc UserAccount
 
 	err := s.pool.QueryRow(ctx, `
@@ -1205,6 +1345,7 @@ func (s *postgresStore) MergeUserProgress(ctx context.Context, targetUID, source
 		ON CONFLICT (uid) DO UPDATE SET
 			current_streak = GREATEST(user_streaks.current_streak, EXCLUDED.current_streak),
 			longest_streak = GREATEST(user_streaks.longest_streak, EXCLUDED.longest_streak),
+			last_active_date = GREATEST(COALESCE(user_streaks.last_active_date, ''), COALESCE(EXCLUDED.last_active_date, '')),
 			today_verses_count = user_streaks.today_verses_count + EXCLUDED.today_verses_count,
 			total_verses_typed = user_streaks.total_verses_typed + EXCLUDED.total_verses_typed,
 			total_chars_typed = user_streaks.total_chars_typed + EXCLUDED.total_chars_typed,
@@ -1215,12 +1356,18 @@ func (s *postgresStore) MergeUserProgress(ctx context.Context, targetUID, source
 	}
 
 	// 5. Reassign sessions, comments, races
-	_, _ = tx.Exec(ctx, `UPDATE typing_sessions SET uid = $1 WHERE uid = $2`, targetUID, sourceUID)
-	_, _ = tx.Exec(ctx, `UPDATE verse_comments SET uid = $1 WHERE uid = $2`, targetUID, sourceUID)
-	_, _ = tx.Exec(ctx, `UPDATE daily_race_results SET uid = $1 WHERE uid = $2`, targetUID, sourceUID)
+	if _, err = tx.Exec(ctx, `UPDATE typing_sessions SET uid = $1 WHERE uid = $2`, targetUID, sourceUID); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `UPDATE verse_comments SET uid = $1 WHERE uid = $2`, targetUID, sourceUID); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `UPDATE daily_race_results SET uid = $1 WHERE uid = $2`, targetUID, sourceUID); err != nil {
+		return err
+	}
 
 	// 6. Merge verse completions
-	_, _ = tx.Exec(ctx, `
+	if _, err = tx.Exec(ctx, `
 		INSERT INTO verse_completions (uid, translation, book_name, chapter, verse, times_completed, last_completed_at)
 		SELECT $1, translation, book_name, chapter, verse, times_completed, last_completed_at
 		FROM verse_completions
@@ -1228,10 +1375,12 @@ func (s *postgresStore) MergeUserProgress(ctx context.Context, targetUID, source
 		ON CONFLICT (uid, translation, book_name, chapter, verse) DO UPDATE SET
 			times_completed = verse_completions.times_completed + EXCLUDED.times_completed,
 			last_completed_at = GREATEST(verse_completions.last_completed_at, EXCLUDED.last_completed_at)
-	`, targetUID, sourceUID)
+	`, targetUID, sourceUID); err != nil {
+		return err
+	}
 
 	// 7. Merge sanctuary settings
-	_, _ = tx.Exec(ctx, `
+	if _, err = tx.Exec(ctx, `
 		INSERT INTO sanctuary_settings (
 			uid, text_color, font_family, caret_aura, audio_profile, celebrate_fx,
 			guardian_name, guardian_pace, guardian_wpm_locked, guardian_locked_wpm,
@@ -1250,12 +1399,12 @@ func (s *postgresStore) MergeUserProgress(ctx context.Context, targetUID, source
 		FROM sanctuary_settings
 		WHERE uid = $2
 		ON CONFLICT (uid) DO UPDATE SET
-			text_color = CASE WHEN sanctuary_settings.text_color = 'emerald' THEN EXCLUDED.text_color ELSE sanctuary_settings.text_color END,
-			font_family = CASE WHEN sanctuary_settings.font_family = 'sans' THEN EXCLUDED.font_family ELSE sanctuary_settings.font_family END,
-			caret_aura = CASE WHEN sanctuary_settings.caret_aura = 'default' THEN EXCLUDED.caret_aura ELSE sanctuary_settings.caret_aura END,
-			audio_profile = CASE WHEN sanctuary_settings.audio_profile = 'classic' THEN EXCLUDED.audio_profile ELSE sanctuary_settings.audio_profile END,
-			celebrate_fx = CASE WHEN sanctuary_settings.celebrate_fx = 'confetti' THEN EXCLUDED.celebrate_fx ELSE sanctuary_settings.celebrate_fx END,
-			guardian_name = CASE WHEN sanctuary_settings.guardian_name = '' OR sanctuary_settings.guardian_name = 'Guardian Angel' THEN EXCLUDED.guardian_name ELSE sanctuary_settings.guardian_name END,
+			text_color = CASE WHEN (sanctuary_settings.text_color = '' OR sanctuary_settings.text_color = 'emerald') AND EXCLUDED.text_color <> '' THEN EXCLUDED.text_color ELSE sanctuary_settings.text_color END,
+			font_family = CASE WHEN (sanctuary_settings.font_family = '' OR sanctuary_settings.font_family = 'sans') AND EXCLUDED.font_family <> '' THEN EXCLUDED.font_family ELSE sanctuary_settings.font_family END,
+			caret_aura = CASE WHEN (sanctuary_settings.caret_aura = '' OR sanctuary_settings.caret_aura = 'default') AND EXCLUDED.caret_aura <> '' THEN EXCLUDED.caret_aura ELSE sanctuary_settings.caret_aura END,
+			audio_profile = CASE WHEN (sanctuary_settings.audio_profile = '' OR sanctuary_settings.audio_profile = 'classic') AND EXCLUDED.audio_profile <> '' THEN EXCLUDED.audio_profile ELSE sanctuary_settings.audio_profile END,
+			celebrate_fx = CASE WHEN (sanctuary_settings.celebrate_fx = '' OR sanctuary_settings.celebrate_fx = 'confetti') AND EXCLUDED.celebrate_fx <> '' THEN EXCLUDED.celebrate_fx ELSE sanctuary_settings.celebrate_fx END,
+			guardian_name = CASE WHEN (sanctuary_settings.guardian_name = '' OR sanctuary_settings.guardian_name = 'Guardian Angel') AND EXCLUDED.guardian_name <> '' THEN EXCLUDED.guardian_name ELSE sanctuary_settings.guardian_name END,
 			guardian_wpm_locked = sanctuary_settings.guardian_wpm_locked OR EXCLUDED.guardian_wpm_locked,
 			guardian_locked_wpm = GREATEST(sanctuary_settings.guardian_locked_wpm, EXCLUDED.guardian_locked_wpm),
 			guardian_level = GREATEST(sanctuary_settings.guardian_level, EXCLUDED.guardian_level),
@@ -1267,24 +1416,50 @@ func (s *postgresStore) MergeUserProgress(ctx context.Context, targetUID, source
 			synced_words = sanctuary_settings.synced_words + EXCLUDED.synced_words,
 			synced_verses = sanctuary_settings.synced_verses + EXCLUDED.synced_verses,
 			synced_books = sanctuary_settings.synced_books + EXCLUDED.synced_books
-	`, targetUID, sourceUID)
+	`, targetUID, sourceUID); err != nil {
+		return err
+	}
+
+	// 8. Clear source guest's transferable rows so re-merging is strictly idempotent
+	for _, q := range []string{
+		`DELETE FROM book_progress WHERE uid = $1`,
+		`DELETE FROM favorites WHERE uid = $1`,
+		`DELETE FROM user_badges WHERE uid = $1`,
+		`DELETE FROM user_streaks WHERE uid = $1`,
+		`DELETE FROM verse_completions WHERE uid = $1`,
+		`DELETE FROM sanctuary_settings WHERE uid = $1`,
+	} {
+		if _, err = tx.Exec(ctx, q, sourceUID); err != nil {
+			return err
+		}
+	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
 
-	// Evict targetUID caches so subsequent reads fetch the freshly merged state
+	// Evict both targetUID and sourceUID caches so subsequent reads fetch freshly merged state
 	s.mu.Lock()
-	delete(s.sanctuaryCache, targetUID)
-	delete(s.streakCache, targetUID)
-	delete(s.badgesCache, targetUID)
-	delete(s.favsCache, targetUID)
-	for k := range s.bookProgCache {
-		if strings.HasPrefix(k, targetUID+"|") {
-			delete(s.bookProgCache, k)
-			delete(s.bookProgFullLoaded, k)
+	for _, u := range []string{targetUID, sourceUID} {
+		delete(s.sanctuaryCache, u)
+		delete(s.streakCache, u)
+		delete(s.badgesCache, u)
+		delete(s.favsCache, u)
+		delete(s.dirtySanctuary, u)
+		delete(s.dirtyStreaks, u)
+		for k := range s.bookProgCache {
+			if strings.HasPrefix(k, u+"|") {
+				delete(s.bookProgCache, k)
+				delete(s.bookProgFullLoaded, k)
+			}
+		}
+		for k := range s.userVerseCompCache {
+			if strings.HasPrefix(k, u+"|") {
+				delete(s.userVerseCompCache, k)
+			}
 		}
 	}
+	s.leaderboardsCache = make(map[string]cachedLeaderboards)
 	s.mu.Unlock()
 	return nil
 }
@@ -1676,11 +1851,13 @@ func (s *postgresStore) GetVerseCompletions(ctx context.Context, uid, translatio
 
 	userCount := 0
 	globalCount := 0
-	_ = s.pool.QueryRow(ctx, `
+	if err := s.pool.QueryRow(ctx, `
 		SELECT
 			COALESCE((SELECT times_completed FROM verse_completions WHERE uid = $1 AND translation = $2 AND book_name = $3 AND chapter = $4 AND verse = $5), 0),
 			COALESCE((SELECT times_completed FROM global_verse_completions WHERE translation = $2 AND book_name = $3 AND chapter = $4 AND verse = $5), 0)
-	`, uid, translation, bookName, chapter, verse).Scan(&userCount, &globalCount)
+	`, uid, translation, bookName, chapter, verse).Scan(&userCount, &globalCount); err != nil {
+		return 0, 0, err
+	}
 
 	s.mu.Lock()
 	if dirtyU, ok := s.dirtyUserVerseComps[uKey]; ok {
@@ -1689,6 +1866,8 @@ func (s *postgresStore) GetVerseCompletions(ctx context.Context, uid, translatio
 	if dirtyG, ok := s.dirtyGlobalVerseComps[gKey]; ok {
 		globalCount += dirtyG.delta
 	}
+	evictIfFull(s.userVerseCompCache)
+	evictIfFull(s.globalVerseCompCache)
 	s.userVerseCompCache[uKey] = userCount
 	s.globalVerseCompCache[gKey] = globalCount
 	s.mu.Unlock()
@@ -1779,6 +1958,9 @@ func (s *postgresStore) GetCustomizations(ctx context.Context, uid string) (*San
 		&angelLvlsJSON, &demonLvlsJSON,
 	)
 	if err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return nil, err
+		}
 		def := SanctuarySettings{
 			TextColor:          "emerald",
 			FontFamily:         "sans",
@@ -1797,7 +1979,8 @@ func (s *postgresStore) GetCustomizations(ctx context.Context, uid string) (*San
 			TrackerUnlocked:    false,
 		}
 		s.mu.Lock()
-		s.sanctuaryCache[uid] = def
+		evictIfFull(s.sanctuaryCache)
+		s.sanctuaryCache[uid] = cloneSanctuarySettings(def)
 		s.mu.Unlock()
 		return &def, nil
 	}
@@ -2008,6 +2191,9 @@ func (s *postgresStore) GetBossRaid(ctx context.Context) (*BossRaid, error) {
 	`).Scan(&b.ID, &b.BossName, &b.BossTitle, &b.BossRank, &b.BossWPM, &b.Level, &b.MaxLevel, &b.IsDemonBoss,
 		&b.MaxHP, &b.CurrentHP, &b.RequiredWPM, &b.Translation, &b.BookName, &b.Chapter, &b.Verse, &b.Text, &b.Conquered, &rawConquerors, &b.UpdatedAt)
 	if err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return nil, err
+		}
 		def := defaultBossRaid()
 		_ = s.ResetBossRaid(ctx, *def)
 		return def, nil
@@ -2037,6 +2223,9 @@ func (s *postgresStore) GetBossRaidForLevel(ctx context.Context, level int, isDe
 	`, level, isDemon).Scan(&b.ID, &b.BossName, &b.BossTitle, &b.BossRank, &b.BossWPM, &b.MaxHP, &b.CurrentHP, &b.RequiredWPM,
 		&b.Translation, &b.BookName, &b.Chapter, &b.Verse, &b.Text, &b.Conquered, &rawConquerors, &b.UpdatedAt)
 	if err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return nil, err
+		}
 		def := defaultBossRaidForLevel(level, isDemon)
 		_ = s.ResetBossRaid(ctx, *def)
 		return def, nil
@@ -2082,7 +2271,7 @@ func (s *postgresStore) RecordBossStrike(ctx context.Context, uid, displayName, 
 			UPDATE boss_raids
 			SET current_hp = GREATEST(0, current_hp - $1),
 			    conquered = (current_hp - $1 <= 0),
-			    conquerors = ($2::jsonb || COALESCE(conquerors, '[]'::jsonb)),
+			    conquerors = COALESCE((SELECT jsonb_agg(elem) FROM (SELECT elem FROM jsonb_array_elements($2::jsonb || COALESCE(conquerors, '[]'::jsonb)) AS elem LIMIT 50) sub), '[]'::jsonb),
 			    updated_at = CURRENT_TIMESTAMP
 			WHERE id = $3
 			RETURNING id, boss_name, boss_title, boss_rank, boss_wpm, COALESCE(level, 2), COALESCE(max_level, 4), COALESCE(is_demon_boss, false),
@@ -2096,7 +2285,7 @@ func (s *postgresStore) RecordBossStrike(ctx context.Context, uid, displayName, 
 			UPDATE boss_raids
 			SET current_hp = GREATEST(0, current_hp - $1),
 			    conquered = (current_hp - $1 <= 0),
-			    conquerors = ($2::jsonb || COALESCE(conquerors, '[]'::jsonb)),
+			    conquerors = COALESCE((SELECT jsonb_agg(elem) FROM (SELECT elem FROM jsonb_array_elements($2::jsonb || COALESCE(conquerors, '[]'::jsonb)) AS elem LIMIT 50) sub), '[]'::jsonb),
 			    updated_at = CURRENT_TIMESTAMP
 			WHERE id = (SELECT id FROM boss_raids ORDER BY updated_at DESC LIMIT 1)
 			RETURNING id, boss_name, boss_title, boss_rank, boss_wpm, COALESCE(level, 2), COALESCE(max_level, 4), COALESCE(is_demon_boss, false),
@@ -2107,6 +2296,9 @@ func (s *postgresStore) RecordBossStrike(ctx context.Context, uid, displayName, 
 		)
 	}
 	if err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return nil, err
+		}
 		def := defaultBossRaid()
 		_ = s.ResetBossRaid(ctx, *def)
 		return def, nil

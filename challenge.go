@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 )
 
@@ -51,8 +52,11 @@ var dailyChallengeCatalog = []challengeRef{
 
 // getDailyChallengeVerse retrieves the deterministic Verse of the Day for a given date
 func getDailyChallengeVerse(dateStr, transID string) (*DailyChallenge, error) {
+	dateStr = strings.TrimSpace(dateStr)
 	if dateStr == "" {
 		dateStr = time.Now().UTC().Format("2006-01-02")
+	} else if parsed, err := time.Parse("2006-01-02", dateStr); err != nil || parsed.Format("2006-01-02") != dateStr {
+		return nil, fmt.Errorf("invalid challenge date format (expected YYYY-MM-DD)")
 	}
 
 	h := sha256.Sum256([]byte(dateStr))
@@ -118,19 +122,36 @@ func verifySubmissionTiming(serverStartTime time.Time, clientDuration float64, t
 	const maxHumanWPM = 240.0
 	minPossibleDuration := words / (maxHumanWPM / 60.0)
 
+	// Guard against NaN/Inf/negative client durations and check against server-measured elapsed time
+	if math.IsNaN(duration) || math.IsInf(duration, 0) || duration <= 0.2 {
+		duration = time.Since(serverStartTime).Seconds()
+		if duration <= 0.2 {
+			duration = 0.5
+		}
+	}
+
 	isPlausible := true
+	if !serverStartTime.IsZero() {
+		serverElapsed := time.Since(serverStartTime).Seconds()
+		// If server clock says passage finished impossibly fast, clamp to physical minimum
+		if serverElapsed < minPossibleDuration*0.85 && duration < minPossibleDuration {
+			isPlausible = false
+		}
+	}
 	if duration < minPossibleDuration {
 		duration = minPossibleDuration
 		isPlausible = false
 	}
 
-	var wpm int
-	if clientWPM > 0 && clientWPM <= 250 {
-		wpm = clientWPM
-	} else {
-		wpm = int(math.Round(words / (duration / 60.0)))
+	// Compute authoritative upper-bound WPM from verified duration; never allow clientWPM to exceed it
+	computedWPM := int(math.Round(words / (duration / 60.0)))
+	if clientWPM > 250 || (clientWPM > 0 && computedWPM > 0 && clientWPM > computedWPM+40 && clientWPM > int(maxHumanWPM)) {
+		isPlausible = false
 	}
-
+	wpm := computedWPM
+	if clientWPM > 0 && clientWPM <= computedWPM {
+		wpm = clientWPM
+	}
 	if wpm > 250 {
 		wpm = 250
 		isPlausible = false
