@@ -1892,13 +1892,21 @@ func (m *DemonManager) GetWildDemonAt(trans, book string, chapter, verse int) *W
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
+	var crossTransMatch *WildDemon
 	for _, d := range m.wildDemons {
-		if d.Translation == trans && d.BookName == book && d.Chapter == chapter && d.Verse == verse {
-			res := *d
-			return &res
+		if d.BookName == book && d.Chapter == chapter && d.Verse == verse {
+			if d.Translation == trans || trans == "" {
+				res := *d
+				return &res
+			}
+			if crossTransMatch == nil {
+				res := *d
+				res.Translation = trans
+				crossTransMatch = &res
+			}
 		}
 	}
-	return nil
+	return crossTransMatch
 }
 
 func (m *DemonManager) GetWildDemon(id string) *WildDemon {
@@ -2763,9 +2771,9 @@ func (m *DemonManager) CheckOrSpawnWildDemonForUser(trans string, v Verse, curre
 
 	m.mu.Lock()
 
-	// 1. Check if a wild demon is already roaming on this verse (lives until defeated)
+	// 1. Check if a wild demon is already roaming on this verse (matches across all Bible translations!)
 	for _, d := range m.wildDemons {
-		if d.Translation == trans && d.BookName == v.BookName && d.Chapter == v.Chapter && d.Verse == v.Verse {
+		if d.BookName == v.BookName && d.Chapter == v.Chapter && d.Verse == v.Verse {
 			// Reset CharIndex to 0 and restore base WPM when a user arrives on the verse so the duel starts cleanly
 			d.CharIndex = 0
 			d.verseEpoch++
@@ -2774,6 +2782,12 @@ func (m *DemonManager) CheckOrSpawnWildDemonForUser(trans string, v Verse, curre
 				d.WPM = baseWPM + d.EnrageCount*2
 			}
 			res := *d
+			if trans != "" {
+				res.Translation = trans
+			}
+			if v.Text != "" {
+				res.Text = cleanVerseText(v.Text)
+			}
 			m.mu.Unlock()
 			return &res, 1.0, false
 		}

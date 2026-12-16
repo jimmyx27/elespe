@@ -105,6 +105,12 @@ func TestFrontendXSSAndContractInvariants(t *testing.T) {
 		`translate3d(`,
 		`id="btnFontSmaller"`,
 		`id="jumpQuickInput"`,
+		`id="btnExperienceMode"`,
+		`body.simple-mode`,
+		`ui_experience_mode`,
+		`function saveOfflineVerseCache(`,
+		`function loadOfflineVerseCache(`,
+		`function renderOfflineCachedVerse(`,
 	} {
 		if !strings.Contains(idx, needle) {
 			t.Errorf("index.html missing expected contract/hardening snippet %q", needle)

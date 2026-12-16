@@ -414,7 +414,13 @@ func (s *localStore) AddFavorite(ctx context.Context, fav Favorite) error {
 		}
 	}
 	fav.CreatedAt = time.Now().UTC()
-	fav.ID = len(s.data.Favorites[fav.UID]) + 1
+	maxID := 0
+	for _, existing := range s.data.Favorites[fav.UID] {
+		if existing.ID > maxID {
+			maxID = existing.ID
+		}
+	}
+	fav.ID = maxID + 1
 	s.data.Favorites[fav.UID] = append(s.data.Favorites[fav.UID], fav)
 	return s.save()
 }
@@ -953,19 +959,24 @@ func (s *localStore) GetRecentChat(ctx context.Context, channel string, limit in
 
 	var filtered []ChatMessage
 	for _, m := range s.data.Chat {
-		if m.Channel == channel || channel == "global" {
+		if m.Channel == channel || (channel == "global" && m.Channel == "") {
 			filtered = append(filtered, m)
 		}
 	}
 
-	if limit <= 0 || limit > len(filtered) {
-		limit = min(50, len(filtered))
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > len(filtered) {
+		limit = len(filtered)
 	}
 	start := len(filtered) - limit
 	if start < 0 {
 		start = 0
 	}
-	return filtered[start:], nil
+	out := make([]ChatMessage, len(filtered[start:]))
+	copy(out, filtered[start:])
+	return out, nil
 }
 
 func (s *localStore) AddChatMessage(ctx context.Context, msg ChatMessage) error {
@@ -1688,17 +1699,27 @@ func (s *localStore) GetBossRaidForLevel(ctx context.Context, level int, isDemon
 }
 
 func (s *localStore) RecordBossStrike(ctx context.Context, uid, displayName, avatarColor string, wpm, damage int) (*BossRaid, error) {
+	return s.RecordBossStrikeForRaid(ctx, "", uid, displayName, avatarColor, wpm, damage)
+}
+
+func (s *localStore) RecordBossStrikeForRaid(ctx context.Context, raidID, uid, displayName, avatarColor string, wpm, damage int) (*BossRaid, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.data.BossRaid == nil {
-		s.data.BossRaid = defaultBossRaid()
-	}
 	if s.data.BossRaids == nil {
 		s.data.BossRaids = make(map[string]*BossRaid)
 	}
+	var b *BossRaid
+	if raidID != "" {
+		b = s.data.BossRaids[raidID]
+	}
+	if b == nil {
+		if s.data.BossRaid == nil {
+			s.data.BossRaid = defaultBossRaid()
+		}
+		b = s.data.BossRaid
+	}
 
-	b := s.data.BossRaid
 	if b.CurrentHP > 0 {
 		b.CurrentHP -= damage
 		if b.CurrentHP <= 0 {
@@ -1725,7 +1746,7 @@ func (s *localStore) RecordBossStrike(ctx context.Context, uid, displayName, ava
 	}
 
 	_ = s.save()
-	res := *b
+	res := cloneBossRaid(*b)
 	return &res, nil
 }
 

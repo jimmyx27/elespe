@@ -2959,7 +2959,7 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 					}
 
 					dn, col, _ := getClientProfile()
-					updatedBoss, _ := activeStore.RecordBossStrike(ctx, uid, dn, col, instantWPM, damage)
+					updatedBoss, _ := activeStore.RecordBossStrikeForRaid(ctx, activeBossRaid.ID, uid, dn, col, instantWPM, damage)
 					if updatedBoss != nil {
 						activeBossRaid = updatedBoss
 						strikeHit := &BossConqueror{

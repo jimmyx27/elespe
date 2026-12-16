@@ -279,6 +279,50 @@ This document chronicles every issue discovered during our full-project code rev
 
 ---
 
+## Batch 6 — UI/UX Polish, Multi-Tenant Isolation, Multi-Translation Parity & Offline Resilience
+
+After stabilizing security and correctness in Batches 1–5, a product & UX audit surfaced architectural bottlenecks affecting user feel, multi-user isolation, non-KJV players, PostgreSQL scale, and offline playability.
+
+### 6.1 Multi-User Boss Raid Pointer Collision & Store Correctness (`store.go`, `store_local.go`, `store_pg.go`, `main.go`)
+
+- **How it was found:** Tracing concurrent Boss Raid strikes in `main.go` revealed `activeStore.RecordBossStrike(ctx, ...)` had no `raidID` parameter and instead mutated a single global pointer (`s.data.BossRaid` in `localStore`, `s.activeBossRaidID` in `postgresStore`) overwritten every time any other user called `GetBossRaidForLevel`. Auditing `localStore` and `postgresStore` also caught `AddFavorite` assigning `ID: len(list) + 1` (ID collisions after deletions) and `GetRecentChat` matching `channel == "global"` against every book channel (`OR $1 = 'global'`).
+- **Why it is an issue:** If User A was fighting Apollyon (Level 4) while User B opened Big Mike (Level 1), User A's next strike secretly hit Big Mike instead of Apollyon. Duplicate favorite IDs broke UI deletion/keying, and opening Global Chat leaked book-specific conversations into the global room.
+- **What NOT to do:**
+  - Never track per-session or per-tier state in a single mutable global "last active ID" pointer on a shared `Store`.
+  - Never synthesize unique IDs from `len(slice) + 1` when elements can be deleted.
+  - Never use `OR $1 = 'global'` in a channel filter unless you intentionally want a firehose of every private/book room.
+- **What TO do:**
+  - Always pass the explicit entity ID (`raidID`) from the caller (`RecordBossStrikeForRaid`) while preserving legacy signatures only as thin compatibility shims.
+  - Compute `maxID + 1` (or use a database sequence / UUID) for list item IDs, and filter chat strictly by exact channel equality.
+- **Fix applied:**
+  - Added `RecordBossStrikeForRaid(ctx, raidID, ...)` to `Store`, `localStore`, and `postgresStore`, and updated `main.go` to pass `activeBossRaid.ID`.
+  - Switched `localStore.AddFavorite` to `maxID + 1`, tightened `GetRecentChat` channel matching in both `localStore` and `postgresStore`, added `LIMIT 100` to `GetDailyRaceResults`, and replaced correlated full-table `COUNT(*)` subqueries in `postgresStore.GetUserAnalytics` with a bounded 2,000-row CTE + `truncateRunes`.
+
+### 6.2 Multi-Translation Wild Demon Parity (`demon.go`)
+
+- **How it was found:** Reviewing `DemonManager.GetWildDemonAt` and `CheckOrSpawnWildDemonForUser` showed strict `d.Translation == trans` matching, while all default and periodic wild demons spawned exclusively on `"kjv"`.
+- **Why it is an issue:** Players reading ESV, NIV, NLT, HCSB, ASV, BBE, or Spanish RVR1909 almost never encountered world demons or unlocked the Demon Tracker despite playing the exact same Bible verses.
+- **What NOT to do:** Never lock world-wide canonical encounters to a single default translation key when the underlying entity is keyed by `(BookName, Chapter, Verse)`.
+- **What TO do:** Match by exact `(Translation, BookName, Chapter, Verse)` first, fall back to matching canonical `(BookName, Chapter, Verse)` across translations, and localize the returned encounter's `Translation` and `Text` to the player's active translation.
+- **Fix applied:** Updated `GetWildDemonAt` and `CheckOrSpawnWildDemonForUser` in `demon.go` to support cross-translation encounters with localized verse text, verified by `TestBossRaidIsolationFavoritesChatAndCrossTranslationDemons`.
+
+### 6.3 Focal Typing Canvas, Simple/Quest Mode, Light Mode Contrast & True Offline Typing (`index.html`, `admin.go`)
+
+- **How it was found:** Auditing `index.html` showed excessive visual clutter around the typing stage (nested borders, neon gradients, low-contrast pale-grey light mode), layout-thrashing `left`/`top` ghost cursors, 1,000+ unbatched DOM appends in `#jumpModal`, broken `Escape` modal dismissal (querying `.modal-overlay.active` instead of `.modal-backdrop.open`), and an offline flow that queued completions without caching verses so users got stuck on the same verse once disconnected. In `admin.go`, PostgreSQL mode returned empty analytics arrays (`[]`) instead of querying `typing_sessions` and `users`.
+- **Why it is an issue:** The core value of a Bible typing trainer is calm, legible Scripture typing; heavy RPG chrome alienates readers who just want distraction-free Scripture typing, and an offline PWA that cannot advance to the next cached verse breaks offline utility.
+- **What NOT to do:**
+  - Never animate cursors with `left`/`top` when GPU-composited `transform: translate3d(...)` avoids layout reflow.
+  - Never append thousands of modal buttons directly to the live DOM without a `DocumentFragment`, or diverge CSS class names between markup and keyboard handlers.
+  - Never wipe the active verse reference to `"Reconnecting..."` on transient socket disconnects.
+- **What TO do:**
+  - Center the UI on a clean focal typing stage with readable typography (`A-/A+` controls), warm accessible light-mode contrast, and an explicit **Simple / Quest mode toggle** (`#btnExperienceMode`, `body.simple-mode`).
+  - Cache loaded verses locally in `localStorage` (`saveOfflineVerseCache` / `renderOfflineCachedVerse`) so offline users can keep completing and navigating cached Scripture while seeing live queued sync counts.
+- **Fix applied:**
+  - Flattened and refined the typing canvas, light-mode parchment palette, calm bottom dock, `A-/A+` sizing, `translate3d` ghost cursors, `DocumentFragment` + quick-jump input in `#jumpModal`, fixed `Escape` modal dismissal, added `#btnExperienceMode` (Simple vs. Quest mode), and implemented local offline Scripture caching with queued sync status in `index.html`.
+  - Completed PostgreSQL admin analytics (`GetAdminAnalytics`) in `admin.go` and expanded regression suites in `concurrency_store_test.go` and `frontend_assets_test.go`.
+
+---
+
 ## Golden Rules Checklist for Future Projects
 
 Use this quick checklist during design and PR review to avoid repeating any of these bug classes:

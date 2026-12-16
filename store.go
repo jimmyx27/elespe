@@ -750,6 +750,7 @@ type Store interface {
 	GetBossRaid(ctx context.Context) (*BossRaid, error)
 	GetBossRaidForLevel(ctx context.Context, level int, isDemon bool) (*BossRaid, error)
 	RecordBossStrike(ctx context.Context, uid, displayName, avatarColor string, wpm, damage int) (*BossRaid, error)
+	RecordBossStrikeForRaid(ctx context.Context, raidID, uid, displayName, avatarColor string, wpm, damage int) (*BossRaid, error)
 	ResetBossRaid(ctx context.Context, raid BossRaid) error
 
 	// Wild Demons & Combat Progression

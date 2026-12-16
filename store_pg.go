@@ -1542,7 +1542,7 @@ func (s *postgresStore) GetRecentChat(ctx context.Context, channel string, limit
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, uid, display_name, avatar_color, channel, content, created_at
 		FROM chat_messages
-		WHERE channel = $1 OR $1 = 'global'
+		WHERE channel = $1
 		ORDER BY created_at DESC
 		LIMIT $2
 	`, channel, limit)
@@ -1596,6 +1596,7 @@ func (s *postgresStore) GetDailyRaceResults(ctx context.Context, dateStr string)
 		FROM daily_race_results
 		WHERE date = $1
 		ORDER BY wpm DESC, duration ASC
+		LIMIT 100
 	`, dateStr)
 	if err != nil {
 		return nil, err
@@ -1727,7 +1728,7 @@ func (s *postgresStore) GetLeaderboards(ctx context.Context, dateStr string) (*L
 }
 
 func (s *postgresStore) GetUserAnalytics(ctx context.Context, uid string) (*UserAnalytics, error) {
-	defaultName := "Typist " + uid[:min(len(uid), 4)]
+	defaultName := "Typist " + truncateRunes(uid, 4)
 	an := &UserAnalytics{
 		UID:             uid,
 		DisplayName:     defaultName,
@@ -1741,6 +1742,21 @@ func (s *postgresStore) GetUserAnalytics(ctx context.Context, uid string) (*User
 			SELECT COALESCE(AVG(wpm), 0)::int AS avg_wpm, COALESCE(MAX(wpm), 0) AS top_wpm
 			FROM typing_sessions
 			WHERE uid = $1 AND wpm > 0
+		),
+		recent_sample AS (
+			SELECT wpm
+			FROM typing_sessions
+			WHERE wpm > 0
+			ORDER BY started_at DESC
+			LIMIT 2000
+		),
+		pct AS (
+			SELECT
+				COUNT(*) FILTER (WHERE rs.wpm < uw.avg_wpm) AS slower_cnt,
+				COUNT(*) AS total_cnt
+			FROM recent_sample rs
+			CROSS JOIN user_wpm uw
+			WHERE uw.avg_wpm > 0
 		)
 		SELECT
 			COALESCE((SELECT display_name FROM user_accounts WHERE uid = $1), $2),
@@ -1751,8 +1767,8 @@ func (s *postgresStore) GetUserAnalytics(ctx context.Context, uid string) (*User
 			COALESCE((SELECT total_seconds FROM user_streaks WHERE uid = $1), 0),
 			uw.avg_wpm,
 			uw.top_wpm,
-			CASE WHEN uw.avg_wpm > 0 THEN (SELECT COUNT(*) FROM typing_sessions WHERE wpm > 0 AND wpm < uw.avg_wpm) ELSE 0 END,
-			CASE WHEN uw.avg_wpm > 0 THEN (SELECT COUNT(*) FROM typing_sessions WHERE wpm > 0) ELSE 0 END
+			COALESCE((SELECT slower_cnt FROM pct), 0),
+			COALESCE((SELECT total_cnt FROM pct), 0)
 		FROM user_wpm uw
 	`, uid, defaultName).Scan(
 		&an.DisplayName,
@@ -2249,6 +2265,10 @@ func (s *postgresStore) GetBossRaidForLevel(ctx context.Context, level int, isDe
 }
 
 func (s *postgresStore) RecordBossStrike(ctx context.Context, uid, displayName, avatarColor string, wpm, damage int) (*BossRaid, error) {
+	return s.RecordBossStrikeForRaid(ctx, "", uid, displayName, avatarColor, wpm, damage)
+}
+
+func (s *postgresStore) RecordBossStrikeForRaid(ctx context.Context, raidID, uid, displayName, avatarColor string, wpm, damage int) (*BossRaid, error) {
 	conq := BossConqueror{
 		UID:         uid,
 		DisplayName: displayName,
@@ -2259,9 +2279,12 @@ func (s *postgresStore) RecordBossStrike(ctx context.Context, uid, displayName, 
 	}
 	conqJSON, _ := json.Marshal([]BossConqueror{conq})
 
-	s.mu.RLock()
-	targetID := s.activeBossRaidID
-	s.mu.RUnlock()
+	targetID := raidID
+	if targetID == "" {
+		s.mu.RLock()
+		targetID = s.activeBossRaidID
+		s.mu.RUnlock()
+	}
 
 	var b BossRaid
 	var rawConquerors []byte

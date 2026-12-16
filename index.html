@@ -2352,6 +2352,38 @@
         transition: transform 0.12s ease-out, opacity 0.2s ease;
       }
 
+      /* ---- Simple Scripture Mode (distraction-free reading & typing without RPG chrome) ---- */
+      #btnExperienceMode {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.3rem;
+        padding: 0 0.65rem;
+        width: auto;
+        font-size: 0.75rem;
+        font-weight: 700;
+      }
+      body.simple-mode #btnExperienceMode {
+        border-color: var(--accent);
+        background: color-mix(in srgb, var(--accent) 14%, transparent);
+        color: var(--text);
+      }
+      body.simple-mode #stageBuffsBar .buff-pills-row:first-child,
+      body.simple-mode #companionDock,
+      body.simple-mode #wildDemonHUD,
+      body.simple-mode #btnAngels,
+      body.simple-mode #btnBossRaid,
+      body.simple-mode #btnDemonTracker,
+      body.simple-mode #btnDailyRace,
+      body.simple-mode .bottom-actions > .bottom-divider:first-of-type,
+      body.simple-mode #ghostCursorsContainer .ghost-cursor {
+        display: none !important;
+      }
+      body.simple-mode .typing-stage {
+        max-width: 820px;
+        margin-left: auto;
+        margin-right: auto;
+      }
+
       @media (max-width: 760px) {
         .typing-stage {
           padding: 1.25rem 1.15rem 1.35rem;
@@ -2440,6 +2472,10 @@
             <button id="btnOpenAccount" class="icon-btn account-btn" title="Account & Identity">
               <span id="userAvatarDot" class="avatar-dot" style="background: #6366f1;">👤</span>
               <span id="userDisplayName" style="font-weight: 700; font-size: 0.78rem;">Guest</span>
+            </button>
+            <button id="btnExperienceMode" class="icon-btn" title="Switch between Quest Mode (Angels & Bosses) and Simple Scripture Mode">
+              <span id="experienceModeIcon">⚔️</span>
+              <span id="experienceModeLabel">Quest</span>
             </button>
             <button id="soundToggle" class="icon-btn" title="Toggle Sound">
               <span id="soundIcon">🔊</span>
@@ -3417,18 +3453,100 @@
         });
       }
 
-      // Offline write queue
+      // Offline write queue & local Scripture verse cache
       const offlineBanner = document.getElementById("offlineBanner");
-      function updateOnlineState() {
-        if (!navigator.onLine) {
+      function getOfflineQueueCount() {
+        try {
+          const queue = JSON.parse(localStorage.getItem("offline_queue") || "[]");
+          return Array.isArray(queue) ? queue.length : 0;
+        } catch (_) {
+          return 0;
+        }
+      }
+
+      function updateOnlineState(forceOffline = false) {
+        const wsOpen = typeof ws !== "undefined" && ws && ws.readyState === WebSocket.OPEN;
+        const isOffline = forceOffline || !navigator.onLine;
+        const queued = getOfflineQueueCount();
+        if (isOffline) {
+          offlineBanner.textContent = queued > 0
+            ? `📡 Offline Mode — ${queued} verse${queued === 1 ? "" : "s"} saved locally and queued to sync when reconnected.`
+            : "📡 Offline Mode — cached passages remain playable and progress will sync once reconnected.";
+          offlineBanner.classList.add("active");
+        } else if (!wsOpen && queued > 0) {
+          offlineBanner.textContent = `🔄 Reconnecting… ${queued} offline verse${queued === 1 ? "" : "s"} waiting to sync.`;
           offlineBanner.classList.add("active");
         } else {
           offlineBanner.classList.remove("active");
           flushOfflineQueue();
         }
       }
-      window.addEventListener("online", updateOnlineState);
-      window.addEventListener("offline", updateOnlineState);
+      window.addEventListener("online", () => updateOnlineState(false));
+      window.addEventListener("offline", () => updateOnlineState(true));
+
+      function offlineVerseCacheKey(trans, book) {
+        return `offline_verse_cache_${trans || "kjv"}_${book || "Genesis"}`;
+      }
+
+      function saveOfflineVerseCache(trans, verseObj, number, total, text) {
+        if (!verseObj || !verseObj.book_name || !number || !text) return;
+        try {
+          const key = offlineVerseCacheKey(trans, verseObj.book_name);
+          const raw = localStorage.getItem(key);
+          const cache = raw ? JSON.parse(raw) : {};
+          cache[String(number)] = {
+            number,
+            total: total || 0,
+            book_name: verseObj.book_name,
+            chapter: verseObj.chapter || 1,
+            verse: verseObj.verse || number,
+            text
+          };
+          // Keep cache bounded to 120 most recent entries per book
+          const keys = Object.keys(cache);
+          if (keys.length > 120) {
+            keys.slice(0, keys.length - 120).forEach((k) => delete cache[k]);
+          }
+          localStorage.setItem(key, JSON.stringify(cache));
+        } catch (_) {}
+      }
+
+      function loadOfflineVerseCache(trans, book) {
+        try {
+          const raw = localStorage.getItem(offlineVerseCacheKey(trans, book));
+          return raw ? JSON.parse(raw) : {};
+        } catch (_) {
+          return {};
+        }
+      }
+
+      function renderOfflineCachedVerse(trans, book, verseNum) {
+        const cache = loadOfflineVerseCache(trans, book);
+        const item = cache[String(verseNum)];
+        if (!item || !item.text) return false;
+        setTypingMode("verse");
+        currentTargetText = item.text;
+        currentTyped = "";
+        hiddenInput.value = "";
+        verseMistakesCount = 0;
+        resetVerseTypingTimer();
+        currentVerseObj = {
+          book_name: item.book_name,
+          chapter: item.chapter,
+          verse: item.verse,
+          text: item.text
+        };
+        currentVerseNum = item.number;
+        if (item.total > 0) totalVersesInBook = item.total;
+        verseRefEl.textContent = `${displayBookName(item.book_name, trans)} ${item.chapter}:${item.verse} (Offline)`;
+        verseCountEl.textContent = totalVersesInBook ? `${item.number} / ${totalVersesInBook}` : `${item.number}`;
+        typingHint.innerHTML = "Offline Mode: Type the cached verse above. Progress will sync automatically when reconnected.";
+        if (verseReader) verseReader._renderedTarget = "";
+        renderVerseProgress();
+        updateNavigationState();
+        focusTyping();
+        return true;
+      }
 
       function queueOfflineVerse(verseItem) {
         try {
@@ -3436,6 +3554,7 @@
           queue.push(verseItem);
           localStorage.setItem("offline_queue", JSON.stringify(queue));
         } catch (_) {}
+        updateOnlineState(true);
       }
 
       function flushOfflineQueue() {
@@ -3990,6 +4109,38 @@
         updateSoundUI();
       };
       updateSoundUI();
+
+      // ---- Simple Scripture vs. Quest Mode Toggle ----
+      const btnExperienceMode = document.getElementById("btnExperienceMode");
+      const experienceModeIcon = document.getElementById("experienceModeIcon");
+      const experienceModeLabel = document.getElementById("experienceModeLabel");
+      function applyExperienceMode(mode, notify = false) {
+        const isSimple = mode === "simple";
+        document.body.classList.toggle("simple-mode", isSimple);
+        if (experienceModeIcon) experienceModeIcon.textContent = isSimple ? "📖" : "⚔️";
+        if (experienceModeLabel) experienceModeLabel.textContent = isSimple ? "Simple" : "Quest";
+        if (btnExperienceMode) {
+          btnExperienceMode.title = isSimple
+            ? "Simple Scripture Mode active — click to restore Quest Mode (Angels, Demons & Boss Raids)"
+            : "Quest Mode active — click for Simple Scripture Mode (pure calm typing)";
+        }
+        try { localStorage.setItem("ui_experience_mode", isSimple ? "simple" : "quest"); } catch (_) {}
+        if (notify) {
+          showToast(
+            isSimple ? "Simple Scripture Mode" : "Quest Mode Active",
+            isSimple ? "Combat & RPG clutter hidden for calm Scripture typing." : "Angels, wild demons, and Boss Raids restored.",
+            isSimple ? "📖" : "⚔️"
+          );
+        }
+      }
+      if (btnExperienceMode) {
+        btnExperienceMode.onclick = () => {
+          const next = document.body.classList.contains("simple-mode") ? "quest" : "simple";
+          applyExperienceMode(next, true);
+          focusTyping();
+        };
+      }
+      applyExperienceMode(localStorage.getItem("ui_experience_mode") || "quest", false);
 
       // ---- Modals Helper & Tabs ----
       function openModal(modal) { modal.classList.add("open"); }
@@ -6232,7 +6383,7 @@
         }
         const totalDurationSec = Math.max(accumulatedTypingMs / 1000, 0.5);
 
-        // If offline, save to local write queue
+        // If offline, save to local write queue and advance through cached verses seamlessly
         if (!ws || ws.readyState !== WebSocket.OPEN) {
           queueOfflineVerse({
             translation: currentTrans,
@@ -6244,8 +6395,28 @@
             timestamp: Date.now(),
             voice_mode: isVoiceMode
           });
+          if (selectedBook && currentMode === "verse") {
+            const prev = bookProgress[selectedBook] || {};
+            const nextV = Math.max(prev.currentVerse || 0, currentVerseNum || 1);
+            bookProgress[selectedBook] = {
+              ...prev,
+              currentVerse: nextV,
+              totalVerses: totalVersesInBook || prev.totalVerses || 1,
+              introCompleted: true
+            };
+            saveLocalBookProgress(currentTrans, bookProgress);
+            saveSelectedBookAndVerse(selectedBook, Math.min(totalVersesInBook || nextV + 1, nextV + 1), currentTrans);
+          }
           playVictoryChime();
-          showToast("Saved Offline", "Passage saved locally. Will sync when online.", "💾");
+          const advancedOffline = renderOfflineCachedVerse(currentTrans, selectedBook, (currentVerseNum || 1) + 1);
+          if (advancedOffline) {
+            showToast("Saved Offline", "Loaded next cached verse — progress will sync when reconnected.", "💾");
+          } else {
+            currentTyped = "";
+            hiddenInput.value = "";
+            renderVerseProgress();
+            showToast("Saved Offline", "Passage saved locally. Reconnect to load new uncached verses.", "💾");
+          }
           return;
         }
 
@@ -6944,7 +7115,8 @@
         ws.onopen = () => {
           resetReconnectDelay();
           isSpectator = false;
-          verseRefEl.textContent = "Loading...";
+          if (!currentVerseObj) verseRefEl.textContent = "Loading...";
+          updateOnlineState(false);
           flushOfflineQueue();
         };
 
@@ -7115,6 +7287,7 @@
               };
               saveLocalBookProgress(currentTrans, bookProgress);
               saveSelectedBookAndVerse(selectedBook, currentVerseNum, currentTrans);
+              saveOfflineVerseCache(msg.translation || currentTrans, msg.verse, msg.number, msg.total, msg.content);
             }
 
             verseRefEl.textContent = `${displayBookName(msg.verse.book_name, msg.translation)} ${msg.verse.chapter}:${msg.verse.verse}`;
@@ -7763,6 +7936,7 @@
 
           if (msg.type === "sync_complete") {
             try { localStorage.removeItem("offline_queue"); } catch (_) {}
+            updateOnlineState(false);
             if (msg.streak) {
               userStreak = msg.streak;
               updateStreakUI();
@@ -8000,7 +8174,14 @@
         };
 
         ws.onclose = () => {
-          verseRefEl.textContent = "Reconnecting...";
+          updateOnlineState(!navigator.onLine);
+          if (!currentTargetText) {
+            const savedBook = selectedBook || localStorage.getItem(`selected_book_${currentTrans}`) || "Genesis";
+            const savedNum = parseInt(localStorage.getItem(`selected_verse_${currentTrans}_${savedBook}`) || "1", 10) || 1;
+            if (!renderOfflineCachedVerse(currentTrans, savedBook, savedNum)) {
+              verseRefEl.textContent = "Reconnecting...";
+            }
+          }
           scheduleReconnect();
         };
 
@@ -8306,7 +8487,11 @@
       btnPrevVerse.onclick = () => {
         if (currentMode !== "verse") return;
         if (currentVerseNum > 1) {
-          ws.send(JSON.stringify({ type: "jump_verse", number: currentVerseNum - 1 }));
+          if (!safeWsSend({ type: "jump_verse", number: currentVerseNum - 1 })) {
+            if (!renderOfflineCachedVerse(currentTrans, selectedBook, currentVerseNum - 1)) {
+              showToast("Offline", "Previous verse isn't cached locally yet.", "📡");
+            }
+          }
         }
       };
 
@@ -8314,7 +8499,11 @@
         if (currentMode !== "verse") return;
         const unlocked = getUnlockedVerseCount(selectedBook);
         if (currentVerseNum < totalVersesInBook && currentVerseNum < unlocked) {
-          ws.send(JSON.stringify({ type: "jump_verse", number: currentVerseNum + 1 }));
+          if (!safeWsSend({ type: "jump_verse", number: currentVerseNum + 1 })) {
+            if (!renderOfflineCachedVerse(currentTrans, selectedBook, currentVerseNum + 1)) {
+              showToast("Offline", "Next verse isn't cached locally yet.", "📡");
+            }
+          }
         } else {
           showToast("Verse Locked", "Complete current verse first to unlock the next.", "🔒");
         }
